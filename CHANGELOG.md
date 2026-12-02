@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.6
+
+- Keep queued voice playback interruptible during quiet PCM pauses: `JitterBuffer` tracks the last queued sample above the silence threshold, `Player` exposes `hasQueuedSpeech`, and `VoiceSession` gates local barge-in on `player.playing || player.hasQueuedSpeech` without changing the Speaking pill or latching on trailing silence (#14).
+
 ## 0.3.5
 
 - Buffer assistant PCM playback through an `AudioWorklet` jitter buffer (with a `ScriptProcessorNode` fallback) so uneven packet delivery plays smoothly without losing barge-in or GPT-Live silent-frame filtering. Thanks to Ainur Minibaev (#12).
