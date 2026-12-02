@@ -166,6 +166,33 @@ describe("JitterBuffer", () => {
     expect(jb.stats.trimmed).toBe(0);
   });
 
+  it("tracks speech across pause markers and excludes the anti-click tail after flush", () => {
+    const jb = new JitterBuffer(RATE, 0.004);
+    jb.push(new Float32Array(FRAME).fill(0.5), 0, 0);
+    jb.end(FRAME, 0);
+    jb.push(new Float32Array(FRAME).fill(0.5), RATE, 0);
+    const pause = RATE / 4;
+    jb.render(new Float32Array(pause), 0);
+    expect(jb.level).toBeGreaterThan(0);
+    expect(jb.buffered()).toBe(FRAME);
+    expect(jb.hasQueuedSpeech).toBe(true);
+    // Enter the second spurt but leave enough queued for the fade tail.
+    jb.render(new Float32Array(jb.startAt - pause + 128), pause);
+    expect(jb.hasQueuedSpeech).toBe(true);
+    jb.flush();
+    expect(jb.hasQueuedSpeech).toBe(false);
+    expect(jb.buffered()).toBeGreaterThan(0);
+  });
+
+  it("clears queued speech if a backlog trim drops all remaining loud samples", () => {
+    const jb = new JitterBuffer(RATE, 0.004);
+    jb.push(new Float32Array(RATE * 2).fill(0.5, 0, RATE), 0, 0);
+    jb.render(new Float32Array(RATE / 5), 0);
+    expect(jb.stats.trimmed).toBeGreaterThan(0);
+    expect(jb.buffered()).toBeGreaterThan(0);
+    expect(jb.hasQueuedSpeech).toBe(false);
+  });
+
   it("drops only a backlog beyond 1.5 s above target", () => {
     const burst = Array.from({ length: 150 }, (_, i) => ({ at: 0, pts: i * FRAME, level: 0.5 }));
     const { jb } = run(burst, 500);

@@ -69,10 +69,11 @@ const Audibility = ${Audibility.toString()};
 class VoicePlayer extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.jb = new JitterBuffer(sampleRate);
+    this.jb = new JitterBuffer(sampleRate, ${AUDIBLE_RMS});
     this.audibility = new Audibility(${AUDIBLE_HOLD} * sampleRate, ${AUDIBLE_RMS});
     this.sinceLevel = 0;
     this.generation = 0;
+    this.queuedSpeech = false;
     this.port.onmessage = ({ data: m }) => {
       if (m.t === "pcm") this.jb.push(m.d, m.p, currentFrame);
       else if (m.t === "end") this.jb.end(m.p, currentFrame);
@@ -84,11 +85,19 @@ class VoicePlayer extends AudioWorkletProcessor {
       } else if (m.t === "stats") {
         this.port.postMessage({ t: "stats", id: m.id, stats: this.jb.snapshot() });
       }
+      this.reportQueuedSpeech();
     };
+  }
+  reportQueuedSpeech() {
+    const on = this.jb.hasQueuedSpeech;
+    if (this.queuedSpeech === on) return;
+    this.queuedSpeech = on;
+    this.port.postMessage({ t: "queuedSpeech", on, generation: this.generation });
   }
   process(_inputs, outputs) {
     const out = outputs[0][0];
     this.jb.render(out, currentFrame);
+    this.reportQueuedSpeech();
     const level = this.jb.level;
     const on = this.audibility.audible;
     if (this.audibility.update(level, out.length)) {
@@ -130,6 +139,7 @@ type EngineInput =
   | { t: "stats"; id: number };
 type PlaybackStats = ReturnType<JitterBuffer["snapshot"]>;
 type EngineOutput =
+  | { t: "queuedSpeech"; on: boolean; generation: number }
   | { t: "audible"; on: boolean; generation: number; level: number }
   | { t: "level"; generation: number; level: number }
   | { t: "stats"; id: number; stats: PlaybackStats };
@@ -141,6 +151,7 @@ export class Player {
   private sink: Sink | null = null;
   private readonly early: EngineInput[] = [];
   private audibleNow = false;
+  private queuedSpeech = false;
   private lastLevel = 0;
   private generation = 0;
   private closed = false;
@@ -185,7 +196,7 @@ export class Player {
 
   private createScriptSink(): Sink {
     const ctx = this.ctx;
-    const jb = new JitterBuffer(ctx.sampleRate);
+    const jb = new JitterBuffer(ctx.sampleRate, AUDIBLE_RMS);
     const audibility = new Audibility(AUDIBLE_HOLD * ctx.sampleRate, AUDIBLE_RMS);
     const now = () => Math.round(ctx.currentTime * ctx.sampleRate);
     // 2048 frames (85 ms at 24 kHz) ride out short main-thread stalls.
@@ -194,6 +205,7 @@ export class Player {
     processor.onaudioprocess = (event) => {
       const out = event.outputBuffer.getChannelData(0);
       jb.render(out, now());
+      this.queuedSpeech = jb.hasQueuedSpeech;
       this.lastLevel = jb.level;
       if (audibility.update(jb.level, out.length)) this.setAudible(audibility.audible);
     };
@@ -201,7 +213,10 @@ export class Player {
     return {
       post: (m) => {
         switch (m.t) {
-          case "pcm": jb.push(m.d, m.p, now()); break;
+          case "pcm":
+            jb.push(m.d, m.p, now());
+            this.queuedSpeech = jb.hasQueuedSpeech;
+            break;
           case "end": jb.end(m.p, now()); break;
           case "flush":
             jb.flush();
@@ -227,6 +242,10 @@ export class Player {
     }
     // The audio thread may have posted an event just before we interrupted it.
     if (m.generation !== this.generation) return;
+    if (m.t === "queuedSpeech") {
+      this.queuedSpeech = m.on;
+      return;
+    }
     this.lastLevel = m.level;
     if (m.t === "audible") this.setAudible(m.on);
   }
@@ -252,6 +271,11 @@ export class Player {
     return this.audibleNow;
   }
 
+  /** Speech still queued for playback, not a silence-only tail or a fade. */
+  get hasQueuedSpeech(): boolean {
+    return this.queuedSpeech;
+  }
+
   /**
    * Queues one chunk. `pts` is its position in the sender's media clock, in
    * samples; empty audio with a pts marks the start of a silent stretch.
@@ -270,6 +294,7 @@ export class Player {
   interrupt() {
     this.early.length = 0;
     this.post({ t: "flush", generation: ++this.generation });
+    this.queuedSpeech = false;
     this.lastLevel = 0;
     this.setAudible(false);
   }
@@ -288,6 +313,7 @@ export class Player {
   async close() {
     if (this.closed) return;
     this.closed = true;
+    this.queuedSpeech = false;
     this.early.length = 0;
     this.setAudible(false);
     this.sink?.close();
