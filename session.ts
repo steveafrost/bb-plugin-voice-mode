@@ -154,7 +154,7 @@ export class VoiceSession {
               if (rms > BARGE_IN_RMS) {
                 loudChunks += 1;
                 quietChunks = 0;
-                if (loudChunks >= BARGE_IN_CHUNKS && player.playing) bargeIn();
+                if (loudChunks >= BARGE_IN_CHUNKS && (player.playing || player.hasQueuedSpeech)) bargeIn();
               } else {
                 loudChunks = 0;
                 if (bargeInActive && ++quietChunks >= BARGE_IN_QUIET_CHUNKS) {

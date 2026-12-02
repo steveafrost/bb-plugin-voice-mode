@@ -49,7 +49,9 @@ it("plays through the ScriptProcessor fallback, reports audibility, and goes sil
   expect(audible / RATE).toBeGreaterThan(0.35);
   expect(active).toHaveBeenCalledTimes(1);
   expect(player.playing).toBe(true);
+  expect(player.hasQueuedSpeech).toBe(true);
   player.interrupt();
+  expect(player.hasQueuedSpeech).toBe(false);
   expect(idle).toHaveBeenCalledTimes(1);
   expect(player.level()).toBe(0);
   const after = render();
@@ -60,6 +62,52 @@ it("plays through the ScriptProcessor fallback, reports audibility, and goes sil
   for (let i = 0; i < 25; i++) player.enqueue(chunk(20), 20000 + i * 480);
   for (let i = 0; i < 4; i++) render();
   expect(active).toHaveBeenCalledTimes(2);
+});
+
+it("keeps queued speech interruptible after 350 ms of quiet PCM without showing Speaking", async () => {
+  const { Context, render } = scriptContext();
+  vi.stubGlobal("AudioContext", Context);
+  const player = new Player(RATE);
+  await player.ready;
+  const active = vi.fn();
+  const idle = vi.fn();
+  player.onActive = active;
+  player.onIdle = idle;
+  player.enqueue(chunk(200));
+  player.enqueue(chunk(900, 0));
+  player.enqueue(chunk(200));
+
+  render(RATE * 0.34); // 140 ms reserve plus the first 200 ms of speech.
+  expect(player.playing).toBe(true);
+  render(RATE * 0.6);
+  expect(player.playing).toBe(false);
+  expect(idle).toHaveBeenCalledTimes(1);
+  expect(player.hasQueuedSpeech).toBe(true);
+
+  player.interrupt();
+  expect(player.hasQueuedSpeech).toBe(false);
+  expect(render(RATE).every((x) => x === 0)).toBe(true);
+  expect(active).toHaveBeenCalledTimes(1);
+});
+
+it("clears queued speech at the last loud sample, before the silent PCM tail drains", async () => {
+  const { Context, render } = scriptContext();
+  vi.stubGlobal("AudioContext", Context);
+  const player = new Player(RATE);
+  await player.ready;
+  expect(player.hasQueuedSpeech).toBe(false);
+  const pcm = new Int16Array(RATE).fill(8000, 0, RATE / 5);
+  player.enqueue(Buffer.from(pcm.buffer).toString("base64"));
+  expect(player.hasQueuedSpeech).toBe(true);
+  render(RATE * 0.34);
+  expect(player.hasQueuedSpeech).toBe(false);
+  render(RATE * 0.4);
+  expect(player.playing).toBe(false);
+  expect((await player.stats()).buffered).toBeGreaterThan(0);
+  expect(player.hasQueuedSpeech).toBe(false);
+  render(RATE);
+  expect((await player.stats()).buffered).toBe(0);
+  expect(player.hasQueuedSpeech).toBe(false);
 });
 
 it("treats empty audio with a position as the start of a pause, not as an underrun", async () => {
@@ -115,15 +163,18 @@ it("ships a self-contained worklet that plays, flushes and posts audibility", ()
     loud += out[0][0].filter((x) => x > 0.4).length;
   }
   expect(loud).toBeGreaterThan(9000);
-  const audibilityEvents = () => posted.filter((m) => (m as { t?: string }).t === "audible");
-  expect(audibilityEvents()).toEqual([expect.objectContaining({ on: true, generation: 0 })]);
+  const events = (type: string) => posted.filter((m) => (m as { t?: string }).t === type);
+  expect(events("audible")).toEqual([expect.objectContaining({ on: true, generation: 0 })]);
+  expect(events("queuedSpeech")).toEqual([{ t: "queuedSpeech", on: true, generation: 0 }]);
   player.port.onmessage({ data: { t: "flush", generation: 1 } });
   const out = [[new Float32Array(128)]];
   setFrame(100 * 128);
   player.process([], out);
   expect(out[0][0].some((x) => x !== 0)).toBe(true); // Fade tail still renders.
   expect(out[0][0].slice(72).every((x) => x === 0)).toBe(true);
-  expect(audibilityEvents()).toHaveLength(1);
+  expect(events("audible")).toHaveLength(1);
+  expect(events("queuedSpeech")).toHaveLength(2);
+  expect(events("queuedSpeech").at(-1)).toEqual({ t: "queuedSpeech", on: false, generation: 1 });
 });
 
 it("ignores stale worklet events after interrupt and reports the next playback", async () => {
@@ -147,11 +198,16 @@ it("ignores stale worklet events after interrupt and reports the next playback",
   player.onActive = active;
   player.onIdle = idle;
   const emit = (data: unknown) => port.onmessage?.({ data });
+  emit({ t: "queuedSpeech", on: true, generation: 0 });
+  expect(player.hasQueuedSpeech).toBe(true);
+  expect(player.playing).toBe(false);
   emit({ t: "audible", on: true, generation: 0, level: 0.5 });
   expect(player.playing).toBe(true);
   player.interrupt();
   expect(port!.postMessage).toHaveBeenCalledWith({ t: "flush", generation: 1 }, []);
   expect(idle).toHaveBeenCalledTimes(1);
+  emit({ t: "queuedSpeech", on: true, generation: 0 });
+  expect(player.hasQueuedSpeech).toBe(false);
   emit({ t: "audible", on: true, generation: 0, level: 0.5 });
   expect(active).toHaveBeenCalledTimes(1);
   expect(player.playing).toBe(false);
@@ -159,6 +215,12 @@ it("ignores stale worklet events after interrupt and reports the next playback",
   emit({ t: "audible", on: false, generation: 0, level: 0 });
   expect(active).toHaveBeenCalledTimes(2);
   expect(idle).toHaveBeenCalledTimes(1);
+  expect(player.level()).toBe(0.25);
+  emit({ t: "queuedSpeech", on: true, generation: 1 });
+  emit({ t: "queuedSpeech", on: false, generation: 0 });
+  expect(player.hasQueuedSpeech).toBe(true);
+  emit({ t: "queuedSpeech", on: false, generation: 1 });
+  expect(player.hasQueuedSpeech).toBe(false);
   expect(player.level()).toBe(0.25);
   await player.close();
   expect(port!.onmessage).toBeNull();

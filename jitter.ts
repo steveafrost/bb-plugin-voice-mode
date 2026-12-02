@@ -44,6 +44,7 @@ export class JitterBuffer {
   ptsMode: boolean | null = null;
   fadeIn = false;
   private flushTail = 0;
+  private queuedSpeechEnd = -Infinity;
   target: number;
   bucketAt = -1;
   bucketMin = Infinity;
@@ -53,7 +54,7 @@ export class JitterBuffer {
   level = 0;
   stats = { underruns: 0, stalled: 0, late: 0, trimmed: 0, spurts: 0, pauseShift: 0, flushes: 0 };
 
-  constructor(rate: number) {
+  constructor(rate: number, private readonly silenceThreshold = 0) {
     this.rate = rate;
     this.minTarget = Math.round(0.06 * rate);
     this.maxTarget = Math.round(0.5 * rate);
@@ -102,6 +103,10 @@ export class JitterBuffer {
     return Math.max(0, n);
   }
 
+  get hasQueuedSpeech() {
+    return this.queuedSpeechEnd !== -Infinity;
+  }
+
   push(data: Float32Array, pts: number | null, now: number) {
     if (this.ptsMode === null) this.ptsMode = pts !== null;
     if (pts === null || !this.ptsMode) pts = this.lastEnd ?? 0;
@@ -119,6 +124,14 @@ export class JitterBuffer {
     }
     this.q.push({ pts, d: data, a: now });
     this.lastEnd = pts + data.length;
+    // The last sample above the silence threshold is enough to tell whether
+    // speech remains after the playhead, even across silent PCM and markers.
+    for (let i = data.length - 1; i >= 0; i--) {
+      if (Math.abs(data[i]) > this.silenceThreshold) {
+        this.queuedSpeechEnd = pts + i + 1;
+        break;
+      }
+    }
     if (this.state === 3 && this.stallArrival < 0) this.stallArrival = now;
     if (this.state === 0 && this.q.length === 1) this.schedule(now);
   }
@@ -160,6 +173,7 @@ export class JitterBuffer {
     this.pauseAt = -1;
     this.stats.flushes++;
     this.flushTail = k;
+    this.queuedSpeechEnd = -Infinity;
     if (k > 0) {
       for (let j = 0; j < k; j++) tail[j] *= (k - j - 1) / k;
       this.q.push({ pts: this.readPts, d: tail.subarray(0, k), a: 0 }, { pts: this.readPts + k, d: null, a: 0 });
@@ -293,6 +307,7 @@ export class JitterBuffer {
       this.fadeIn = true;
     }
     if (this.ptsMode && this.state === 2) this.trim();
+    if (this.readPts >= this.queuedSpeechEnd) this.queuedSpeechEnd = -Infinity;
     // The click-prevention tail must not reactivate audibility after barge-in.
     const tail = Math.min(this.flushTail, n);
     this.flushTail -= tail;
