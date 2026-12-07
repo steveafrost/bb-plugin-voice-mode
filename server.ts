@@ -1338,6 +1338,7 @@ export default async function plugin(bb: BbPluginApi) {
     return {
       onOpen(socket) {
         browser = socket;
+        bb.log.debug(`voice session ${threadId}: websocket opened`);
         if (!/^thr_[a-z0-9]+$/u.test(threadId)) return fail(new Error("Missing or invalid threadId"));
         start().catch(fail);
       },

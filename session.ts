@@ -97,6 +97,7 @@ export class VoiceSession {
     const ws = new WebSocket(sessionUrl(this.threadId));
     let stopMic: (() => Promise<void>) | null = null;
     let ended = false;
+    let readyReceived = false;
     let bargeInActive = false;
     let quietChunks = 0;
     const send = (message: BrowserToServer) => {
@@ -124,6 +125,7 @@ export class VoiceSession {
       const message = JSON.parse(String(event.data)) as ServerToBrowser;
       switch (message.type) {
         case "READY": {
+          readyReceived = true;
           let unavailable = "Audio playback unavailable";
           try {
             const player = new Player(message.outputHz);
@@ -214,10 +216,25 @@ export class VoiceSession {
       }
     };
     ws.onerror = () => {
+      if (ended) return;
       this.set({ caption: "Could not reach the Voice Mode backend" });
       void cleanup("error");
     };
-    ws.onclose = () => void cleanup("off");
+    ws.onclose = (event) => {
+      if (ended) return;
+      if (!readyReceived) {
+        const reason = event?.reason?.trim();
+        const detail = reason
+          ? ` (${reason})`
+          : event?.code && event.code !== 1000
+            ? ` (code ${event.code})`
+            : "";
+        this.set({ caption: `Could not reach the Voice Mode backend${detail}` });
+        void cleanup("error");
+        return;
+      }
+      void cleanup("off");
+    };
   }
 }
 

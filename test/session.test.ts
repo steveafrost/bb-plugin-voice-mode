@@ -43,14 +43,20 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-async function start() {
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+async function connect() {
   let browser!: Socket;
   class Socket {
     static OPEN = 1;
     readyState = Socket.OPEN;
     onmessage!: (event: { data: string }) => Promise<void>;
+    onerror!: () => void;
+    onclose!: (event: { code: number; reason: string }) => void;
     send = vi.fn();
-    close() {}
+    close() {
+      this.readyState = 3;
+    }
     constructor() { browser = this; }
   }
   vi.stubGlobal("WebSocket", Socket);
@@ -64,15 +70,25 @@ async function start() {
   const session = new VoiceSession("thr_test");
   await session.start();
   const receive = (message: ServerToBrowser) => browser.onmessage({ data: JSON.stringify(message) });
+  const close = async (code = 1000, reason = "") => {
+    browser.readyState = 3;
+    browser.onclose({ code, reason });
+    await flush();
+  };
+  const say = (rms: number) => mic("input", rms);
+  return { session, browser, receive, close, say };
+}
+
+async function start() {
+  const { session, receive, close, say } = await connect();
   await receive({ type: "READY", inputHz: 24000, outputHz: 24000 });
   const playback = audio.player!;
   const activate = () => {
     playback.playing = true;
     playback.onActive?.();
   };
-  const say = (rms: number) => mic("input", rms);
   const receiveAudio = (frame: string, pts?: number) => receive({ type: "AUDIO", base64Data: frame, pts });
-  return { session, receive, receiveAudio, playback, activate, say };
+  return { session, receive, receiveAudio, playback, activate, say, close };
 }
 
 it("waits for audible output and resumes after two quiet mic chunks following barge-in", async () => {
@@ -155,4 +171,72 @@ it("does not flash speaking when mic speech starts while assistant audio is buff
   activate();
   expect(phases).toEqual(["speaking"]);
   await session.stop();
+});
+
+it("shows an error when the websocket closes cleanly before READY", async () => {
+  const { session, close } = await connect();
+  await close(1000, "");
+  expect(session.getState()).toMatchObject({
+    phase: "error",
+    caption: "Could not reach the Voice Mode backend",
+  });
+});
+
+it("includes the close reason when the websocket closes before READY", async () => {
+  const { session, close } = await connect();
+  await close(1008, "Forbidden");
+  expect(session.getState()).toMatchObject({
+    phase: "error",
+    caption: "Could not reach the Voice Mode backend (Forbidden)",
+  });
+});
+
+it("includes a non-1000 close code when the websocket closes before READY without a reason", async () => {
+  const { session, close } = await connect();
+  await close(1011, "");
+  expect(session.getState()).toMatchObject({
+    phase: "error",
+    caption: "Could not reach the Voice Mode backend (code 1011)",
+  });
+});
+
+it("stays off with an empty caption after manual stop() before READY", async () => {
+  const { session, close } = await connect();
+  await session.stop();
+  await close(1000, "");
+  expect(session.getState()).toMatchObject({ phase: "off", caption: "" });
+});
+
+it("preserves a server ERROR caption when onclose fires before READY", async () => {
+  const { session, receive, close } = await connect();
+  await receive({ type: "ERROR", message: "Missing OpenAI API key" });
+  await close(1000, "");
+  expect(session.getState()).toMatchObject({
+    phase: "error",
+    caption: "Missing OpenAI API key",
+  });
+});
+
+it("stays off when server sends ENDED before READY", async () => {
+  const { session, receive, close } = await connect();
+  await receive({ type: "ENDED" });
+  await close(1000, "");
+  expect(session.getState()).toMatchObject({ phase: "off", caption: "" });
+});
+
+it("does not overwrite ws.onerror caption when ws.onclose follows immediately", async () => {
+  const { session, browser } = await connect();
+  browser.onerror();
+  browser.onclose({ code: 1006, reason: "" });
+  await flush();
+  expect(session.getState()).toMatchObject({
+    phase: "error",
+    caption: "Could not reach the Voice Mode backend",
+  });
+});
+
+it("ends cleanly when the websocket closes after READY", async () => {
+  const { session, close } = await start();
+  await close(1000, "");
+  expect(session.getState()).toMatchObject({ phase: "off", caption: "" });
 });
