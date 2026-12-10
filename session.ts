@@ -206,10 +206,9 @@ export class VoiceSession {
           player?.interrupt();
           break;
         case "TRANSCRIPT":
-          if (message.role === "assistant") {
-            bargeInActive = false;
-            quietChunks = 0;
-          }
+          // Captions never release the barge-in latch: GPT-Live streams the
+          // interrupted reply's transcript deltas while the user still talks.
+          // INTERRUPTION and quiet mic chunks release it.
           this.set({ caption: `${message.role === "user" ? "You" : "Voice"}: ${message.text}` });
           break;
         case "TOOL":

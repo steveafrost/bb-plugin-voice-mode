@@ -135,6 +135,23 @@ it("interrupts queued speech during quiet playback, before mic silence resets th
   await session.stop();
 });
 
+it("keeps dropping the interrupted reply when its transcript deltas arrive mid barge-in", async () => {
+  const { session, receive, receiveAudio, activate, say } = await start();
+  await receiveAudio("reply");
+  activate();
+  for (let i = 0; i < BARGE_IN_CHUNKS; i++) say(0.1);
+  expect(audio.interrupt).toHaveBeenCalledTimes(1);
+  // GPT-Live keeps streaming captions of the reply the user talked over.
+  await receive({ type: "TRANSCRIPT", role: "assistant", text: "Sure, I" });
+  say(0); // a dip between syllables
+  await receiveAudio("rest of the old reply");
+  expect(audio.enqueue).toHaveBeenCalledTimes(1);
+  say(0);
+  await receiveAudio("new reply");
+  expect(audio.enqueue).toHaveBeenLastCalledWith("new reply", undefined);
+  await session.stop();
+});
+
 it.each(["empty", "trailing silent PCM"])("does not latch barge-in for %s and keeps the next reply's first audio", async (queue) => {
   const { session, receiveAudio, playback, activate, say } = await start();
   if (queue === "trailing silent PCM") {
