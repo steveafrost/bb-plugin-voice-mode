@@ -600,9 +600,13 @@ function ThreadComposerVoice({
   }
   const showing = phase !== "off" || closing;
 
-  useEffect(() => session.retain(), [session]);
+  // Layout effects from here down: retaining, placing the portal and flagging
+  // the form must all land before the first paint. With plain effects a thread
+  // switch painted bb's send arrow (or the pill in the action slot, or both
+  // buttons) for a frame before our control took its place.
+  useLayoutEffect(() => session.retain(), [session]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const start = anchor.current;
     if (!start) return;
     const portal = document.createElement("span");
@@ -619,8 +623,15 @@ function ThreadComposerVoice({
         composerRoot?.querySelector(SUBMIT_GROUP_SELECTOR) ??
         null;
       if (group && portal.nextSibling !== group) group.before(portal);
+      // Without the host nothing of ours stands in for bb's controls: unhide them.
+      if (!portal.isConnected) {
+        composerRoot?.removeAttribute(VOICE_SEND_ATTR);
+        composerRoot?.removeAttribute(LIVE_ATTR);
+      }
       setHost(portal.isConnected ? portal : null);
     };
+    // Only observer callbacks wait for a frame (to batch a burst of mutations);
+    // the first placement in watch() is synchronous.
     const schedule = () => {
       if (!frame) frame = requestAnimationFrame(place);
     };
@@ -661,7 +672,7 @@ function ThreadComposerVoice({
   // pill stands in for bb's mic (and for send, until you type).
   const showStart = canStart && phase === "off" && !closing;
   const hideSend = canStart && phase !== "error";
-  useEffect(() => {
+  useLayoutEffect(() => {
     const root = host?.closest("form");
     if (!root) return;
     root.toggleAttribute(VOICE_SEND_ATTR, hideSend);
