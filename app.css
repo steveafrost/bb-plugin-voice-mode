@@ -7,8 +7,12 @@
 
 /* Hide the whole submit group, not just the menu inside it: an empty group is
    still a flex item and would add a trailing gap, nudging the waveform (and
-   the mic) left of where send sits. */
-[data-voice-mode-send] [data-promptbox-submit-group] {
+   the mic) left of where send sits. On a touch device bb puts its dictation
+   mic in this group while the composer is empty and drops the one beside it,
+   so leave the group alone then: the waveform sits next to bb's mic. While
+   live the pill stands in for the mic, so the whole group goes as before. */
+[data-voice-mode-send] [data-promptbox-submit-group]:not(:has(button[aria-label="Start voice input"])),
+[data-voice-mode-send][data-voice-mode-live] [data-promptbox-submit-group] {
   display: none;
 }
 
