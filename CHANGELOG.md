@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.7
+
+Fixes from a bug hunt across the composer, the session lifecycle and the realtime backend (#16).
+
+- Stop the waveform button painting as a square box, a send arrow or a double button for a frame on thread switch, composer mount and session start. Its look is copied before first paint and its transitions are held until it has painted once.
+- Put the pill straight into the sidebar, in the chosen widget style, when you leave a live thread. The previous thread's pill no longer slides closed inside the next thread's composer.
+- Show an error that happens while you are away from the thread in the sidebar pill, and clear it, instead of leaving it stale in the thread.
+- Keep bb's dictation mic visible on touch devices in an empty composer, and re-read the waveform's size when the composer changes width.
+- Compact composer: send an unhosted session to the floating pill, and host the button only when there is exactly one compact composer and one compact form.
+- Give each `start()` its own run: a double start opens one socket, a `stop()` during connect cancels it, and an old cleanup cannot clobber a restarted session.
+- Show an error when the socket closes before READY instead of going quiet (#15).
+- Release the mic if capture setup fails after permission is granted, and resume suspended audio contexts.
+- Stop assistant transcript deltas releasing the barge-in latch.
+- Retry or release a refused `response.create` instead of blocking later spoken updates.
+- Fall back to the API key in auto mode when the catalog plugin cannot list models.
+
 ## 0.3.6
 
 - Keep queued voice playback interruptible during quiet PCM pauses: `JitterBuffer` tracks the last queued sample above the silence threshold, `Player` exposes `hasQueuedSpeech`, and `VoiceSession` gates local barge-in on `player.playing || player.hasQueuedSpeech` without changing the Speaking pill or latching on trailing silence (#14).
