@@ -544,6 +544,15 @@ function useSendButtonLook(ref: React.RefObject<HTMLElement | null>) {
 function StartVoiceButton({ session, docked }: { session: VoiceSession; docked: boolean }) {
   const ref = useRef<HTMLButtonElement>(null);
   const look = useSendButtonLook(ref);
+  // No transitions until the copied look has painted once. bb (or a theme) can
+  // put `transition: all` on buttons, and then the button animates from its
+  // fallback shape (a rounded-md box) to the send shape on every thread switch,
+  // even though the look is applied before the first paint.
+  const [settled, setSettled] = useState(false);
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => setSettled(true));
+    return () => cancelAnimationFrame(frame);
+  }, []);
   return (
     <span className="voice-mode-start ml-1 inline-flex" data-tip="Start new voice chat">
       <button
@@ -554,7 +563,7 @@ function StartVoiceButton({ session, docked }: { session: VoiceSession; docked: 
           rememberExpandFrom(session, event.currentTarget, docked);
           void session.start();
         }}
-        style={look}
+        style={settled ? look : { ...look, transition: "none" }}
         className="inline-flex h-8 cursor-pointer items-center justify-center rounded-md bg-foreground px-2 text-background transition-[filter] duration-150 hover:brightness-90 hover:duration-0 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring max-md:pointer-coarse:h-10 max-md:pointer-coarse:px-3"
       >
         <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden className="size-4">
