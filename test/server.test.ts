@@ -72,6 +72,7 @@ async function startSession(options: {
   connectionUrl?: string;
   connectionError?: Error;
   refreshError?: Error;
+  catalogError?: Error;
   latestModelsOnly?: boolean;
   realtimeModels?: Array<{ id: string; name: string; vendor: string; groupLabel?: string }>;
   transcribeModels?: Array<{ id: string; name: string; vendor: string; groupLabel?: string }>;
@@ -121,6 +122,7 @@ async function startSession(options: {
           outputSchema: z.ZodType;
         }) => {
           if (method === "models.list") {
+            if (options.catalogError) throw options.catalogError;
             return outputSchema.parse({
               ...(!options.omitCatalogMetadata ? { scope: input.scope, fetchedAt: Date.now() } : {}),
               ...(options.latestModelsOnly !== undefined ? { latestModelsOnly: options.latestModelsOnly } : {}),
@@ -489,6 +491,19 @@ describe("connection", () => {
       await expect(harness.callRpc("models.list", { scope: "realtime" })).rejects.toThrow(message);
     },
   );
+
+  it("falls back to the API key in auto mode when the catalog plugin fails, and not in plugin mode", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => ({ data: [{ id: "gpt-realtime-2" }] }) })));
+    const failing = { connectionPlugin: true, catalogError: new Error("Missing proxy token") };
+    const auto = await startSession({ ...failing, settings: { openaiApiKey: "sk-test" } });
+    expect(await auto.harness.callRpc("models.list", { scope: "realtime" })).toEqual({
+      models: [{ id: "gpt-realtime-2", name: "gpt-realtime-2", vendor: "openai", api: "openai-realtime" }],
+    });
+    const noKey = await startSession(failing);
+    await expect(noKey.harness.callRpc("models.list", { scope: "realtime" })).rejects.toThrow("Missing proxy token");
+    const pluginOnly = await startSession({ ...failing, settings: { connection: "plugin", openaiApiKey: "sk-test" } });
+    await expect(pluginOnly.harness.callRpc("models.list", { scope: "realtime" })).rejects.toThrow("Missing proxy token");
+  });
 
   it("lists OpenAI models for the API key, tagging realtime and GPT-Live ones", async () => {
     vi.stubGlobal(

@@ -393,6 +393,7 @@ export default async function plugin(bb: BbPluginApi) {
       const catalogs = methods.filter((entry) => entry.method === "models.list" && entry.pluginId !== PLUGIN_ID);
       const provider = catalogs.find((entry) => entry.pluginId === connProvider?.pluginId) ?? catalogs[0];
       if (provider) {
+        // Like resolveConnection: in auto mode a failing plugin falls back to the API key.
         const res = await bb.sdk.plugins.callRpc({
           pluginId: provider.pluginId,
           method: "models.list",
@@ -402,8 +403,13 @@ export default async function plugin(bb: BbPluginApi) {
             ...(refresh ? { refresh: true } : {}),
           },
           outputSchema: ProviderModelsOutput,
+        }).catch((error: unknown) => {
+          if (mode !== "auto" || !openaiApiKey?.trim()) throw error;
+          const message = error instanceof Error ? error.message : String(error);
+          bb.log.warn(`voice models: ${provider.pluginId} could not list models: ${message}; using the OpenAI API key`);
+          return null;
         });
-        return {
+        if (res) return {
           models:
             scope === "delegation"
               ? res.models.filter(
