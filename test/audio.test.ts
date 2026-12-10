@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { Audibility, Player, workletSource } from "../audio";
+import { Audibility, Player, startMic, workletSource } from "../audio";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -246,4 +246,53 @@ it("needs sustained quiet before reporting the voice idle", () => {
   for (let i = 0; i < 10; i++) changed ||= a.update(0, 128);
   expect(changed).toBe(true);
   expect(a.audible).toBe(false);
+});
+
+it("resumes a suspended playback context and leaves a running one alone", async () => {
+  const { Context } = scriptContext();
+  const resume = vi.fn(() => Promise.resolve());
+  let state = "suspended";
+  class Suspendable extends Context {
+    get state() { return state; }
+    resume = resume;
+  }
+  vi.stubGlobal("AudioContext", Suspendable);
+  const player = new Player(RATE);
+  await player.ready;
+  expect(resume).toHaveBeenCalledTimes(1);
+  player.enqueue(chunk(20), 0);
+  expect(resume).toHaveBeenCalledTimes(2);
+  state = "running";
+  player.enqueue(chunk(20), 480);
+  expect(resume).toHaveBeenCalledTimes(2);
+});
+
+it("releases the mic and its context when setup fails after permission", async () => {
+  const stop = vi.fn();
+  const close = vi.fn(() => Promise.resolve());
+  vi.stubGlobal("navigator", {
+    mediaDevices: { getUserMedia: async () => ({ getTracks: () => [{ stop }, { stop }] }) },
+  });
+  vi.stubGlobal("AudioContext", class {
+    state = "running";
+    close = close;
+    createMediaStreamSource() {
+      throw new Error("sample rates differ");
+    }
+  });
+  await expect(startMic(RATE, () => false, () => {})).rejects.toThrow("sample rates differ");
+  expect(stop).toHaveBeenCalledTimes(2);
+  expect(close).toHaveBeenCalledTimes(1);
+});
+
+it("releases the mic when the capture context cannot be created", async () => {
+  const stop = vi.fn();
+  vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [{ stop }] }) } });
+  vi.stubGlobal("AudioContext", class {
+    constructor() {
+      throw new Error("unsupported rate");
+    }
+  });
+  await expect(startMic(RATE, () => false, () => {})).rejects.toThrow("unsupported rate");
+  expect(stop).toHaveBeenCalledTimes(1);
 });
