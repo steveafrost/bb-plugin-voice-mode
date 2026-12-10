@@ -604,7 +604,10 @@ function ThreadComposerVoice({
   // the form must all land before the first paint. With plain effects a thread
   // switch painted bb's send arrow (or the pill in the action slot, or both
   // buttons) for a frame before our control took its place.
-  useLayoutEffect(() => session.retain(), [session]);
+  // An overlay host with no form to sit in shows nothing itself, so it leaves
+  // the session undocked and the floating pill shows it.
+  const hosted = !inOverlay || host !== null;
+  useLayoutEffect(() => (hosted ? session.retain() : undefined), [session, hosted]);
 
   useLayoutEffect(() => {
     const start = anchor.current;
@@ -685,8 +688,9 @@ function ThreadComposerVoice({
     <VoicePill session={session} closing={closing} toStart={canStart && !!host} onClosed={() => setClosing(false)} />
   );
   // Without a composer slot to sit in, only a live session is worth showing
-  // (mute, end, back to the thread).
-  const inline = undocked || isLive(phase) || phase === "error" || closing;
+  // (mute, end, back to the thread). Never inline from the app overlay: there
+  // it would draw unpositioned at the top of the app.
+  const inline = !inOverlay && (undocked || isLive(phase) || phase === "error" || closing);
   return (
     <>
       <span ref={anchor} hidden />
