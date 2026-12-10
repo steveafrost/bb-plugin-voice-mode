@@ -10,7 +10,7 @@
 // the composer form so app.css can hide bb's controls. On wide screens a
 // composer action places the portal; bb doesn't mount plugin actions in its
 // compact (phone / collapsed) composer, so there the app overlay hosts the same
-// UI and pairs each host with a form by position.
+// UI and pairs its host with the one compact form.
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -426,9 +426,9 @@ function warnUnhostedComposers(composers: readonly CompactComposer[], formCount:
     );
     return;
   }
-  if (formCount !== compact) {
+  if (formCount !== compact || compact > 1) {
     warnOnce(
-      `voice mode is standing down: ${compact} compact thread composer(s) vs ${formCount} compact form(s).`,
+      `voice mode is standing down: ${compact} compact thread composer(s) vs ${formCount} compact form(s); it hosts only one of each.`,
       { composers: compact, forms: formCount },
     );
   }
@@ -437,9 +437,10 @@ function warnUnhostedComposers(composers: readonly CompactComposer[], formCount:
 /**
  * The app overlay's stand-in for the composer action, for the thread composers
  * bb is drawing compact. Their plugin action slots exist but never render, so
- * this is the only way in. Each host pairs with a form by position; when the
- * counts disagree (a composer in the way that we don't host) it renders
- * nothing, leaving bb's own controls untouched rather than guessing.
+ * this is the only way in. The host pairs with the form only when there is one
+ * of each; otherwise (two compact composers, or one in the way that we don't
+ * host) it renders nothing, leaving bb's own controls untouched rather than
+ * guessing.
  */
 function CompactVoiceButtons() {
   const composers = useComposers();
