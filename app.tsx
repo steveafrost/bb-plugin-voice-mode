@@ -470,7 +470,10 @@ function CompactVoiceButtons() {
  */
 function useSendButtonLook(ref: React.RefObject<HTMLElement | null>) {
   const [look, setLook] = useState<React.CSSProperties>({});
-  useEffect(() => {
+  // A layout effect, so the copied look lands before the first paint. With a
+  // plain effect the button painted once with its fallback classes (a
+  // rounded-md box) on every thread switch, then snapped to the send shape.
+  useLayoutEffect(() => {
     const form = ref.current?.closest("form");
     if (!form) return;
     const read = () => {
