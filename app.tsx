@@ -374,7 +374,9 @@ function ComposerVoice() {
   // bb renders no plugin composer actions in its compact composer, so nothing
   // here mounts there; CompactVoiceButtons hosts it from the app overlay.
   if (!threadId || composer.layout === "compact") return null;
-  return <ThreadComposerVoice threadId={threadId} canStart={composer.isEmpty && !composer.isRunning} />;
+  // Keyed by thread: bb can keep this action mounted across a thread switch,
+  // and the last thread's phase must not slide closed in the next composer.
+  return <ThreadComposerVoice key={threadId} threadId={threadId} canStart={composer.isEmpty && !composer.isRunning} />;
 }
 
 /**
@@ -447,7 +449,7 @@ function CompactVoiceButtons() {
     <>
       {hosts.map((host) => (
         <ThreadComposerVoice
-          key={host.key}
+          key={`${host.key}:${host.threadId}`}
           threadId={host.threadId}
           canStart={host.canStart}
           compactIndex={host.compactIndex}
@@ -468,9 +470,10 @@ function useSendButtonLook(ref: React.RefObject<HTMLElement | null>) {
   // plain effect the button painted once with its fallback classes (a
   // rounded-md box) on every thread switch, then snapped to the send shape.
   useLayoutEffect(() => {
-    const form = ref.current?.closest("form");
-    if (!form) return;
     const read = () => {
+      // Looked up on every read: the button can move to another form's portal.
+      const form = ref.current?.closest("form");
+      if (!form) return;
       // The compact composer has no send menu: bb sends from a plain button in
       // the submit group, so copy that one's size and colors instead.
       const menu = form.querySelector<HTMLElement>(SEND_SELECTOR);
