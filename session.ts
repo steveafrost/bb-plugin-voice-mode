@@ -35,6 +35,10 @@ export class VoiceSession {
   private player: Player | null = null;
   private micLevel = 0;
   private mounts = 0;
+  /** Counts start() calls; a cleanup that is not the latest run leaves shared state alone. */
+  private runs = 0;
+  /** The run that holds the session, from the first line of start() until it ends; 0 when none. */
+  private owner = 0;
 
   constructor(readonly threadId: string) {}
 
@@ -85,17 +89,26 @@ export class VoiceSession {
   }
 
   async stop() {
+    // Also abandons a start() that is still waiting for another session to end.
+    this.owner = 0;
     const run = this.teardown;
     this.teardown = null;
     await run?.();
   }
 
   async start() {
-    if (this.teardown) return;
+    // Claim the session before the first await: a second start() (double
+    // click, click plus shortcut) must not open a second socket, and a stop()
+    // during the wait must cancel this one.
+    if (this.owner) return;
+    const run = ++this.runs;
+    this.owner = run;
     for (const other of sessions.values()) if (other !== this) await other.stop();
+    if (this.owner !== run) return;
     this.set({ phase: "connecting", caption: "", agentStatus: null, muted: false });
     const ws = new WebSocket(sessionUrl(this.threadId));
     let stopMic: (() => Promise<void>) | null = null;
+    let player: Player | null = null;
     let ended = false;
     let readyReceived = false;
     let bargeInActive = false;
@@ -108,17 +121,22 @@ export class VoiceSession {
       ended = true;
       bargeInActive = false;
       quietChunks = 0;
-      this.teardown = null;
+      // Give up only what this run owns; a newer run may hold the session by now.
+      if (this.owner === run) this.owner = 0;
+      if (this.teardown === teardown) this.teardown = null;
       send({ type: "END" });
       ws.close();
-      const closePlayer = this.player?.close();
-      this.player = null;
+      const closePlayer = player?.close();
+      if (this.player === player) this.player = null;
       await stopMic?.();
       await closePlayer;
+      // A restart during the awaits above owns the state now.
+      if (this.runs !== run) return;
       this.micLevel = 0;
       this.set({ phase: next, muted: false, ...(next === "off" ? { caption: "" } : {}) });
     };
-    this.teardown = () => cleanup("off");
+    const teardown = () => cleanup("off");
+    this.teardown = teardown;
 
     ws.onmessage = async (event) => {
       if (ended) return;
@@ -128,24 +146,25 @@ export class VoiceSession {
           readyReceived = true;
           let unavailable = "Audio playback unavailable";
           try {
-            const player = new Player(message.outputHz);
-            this.player = player;
+            const output = new Player(message.outputHz);
+            player = output;
+            this.player = output;
             let loudChunks = 0;
             const bargeIn = () => {
               // interrupt() reports idle synchronously; suppress new audio first.
               bargeInActive = true;
-              player.interrupt();
+              output.interrupt();
             };
-            player.onActive = () => {
+            output.onActive = () => {
               if (ended) return;
               // Speech may have started while output was still buffering.
               if (bargeInActive || loudChunks >= BARGE_IN_CHUNKS) bargeIn();
               else if (this.state.phase === "listening") this.set({ phase: "speaking" });
             };
-            player.onIdle = () => {
+            output.onIdle = () => {
               if (!ended && this.state.phase === "speaking") this.set({ phase: "listening" });
             };
-            await player.ready;
+            await output.ready;
             if (ended) break;
 
             unavailable = "Microphone unavailable";
@@ -156,7 +175,7 @@ export class VoiceSession {
               if (rms > BARGE_IN_RMS) {
                 loudChunks += 1;
                 quietChunks = 0;
-                if (loudChunks >= BARGE_IN_CHUNKS && (player.playing || player.hasQueuedSpeech)) bargeIn();
+                if (loudChunks >= BARGE_IN_CHUNKS && (output.playing || output.hasQueuedSpeech)) bargeIn();
               } else {
                 loudChunks = 0;
                 if (bargeInActive && ++quietChunks >= BARGE_IN_QUIET_CHUNKS) {
@@ -169,7 +188,7 @@ export class VoiceSession {
               await stopMic();
               break;
             }
-            this.set({ phase: player.playing ? "speaking" : "listening" });
+            this.set({ phase: output.playing ? "speaking" : "listening" });
           } catch (error) {
             if (ended) break;
             this.set({ caption: `${unavailable}: ${error instanceof Error ? error.message : String(error)}` });
@@ -179,12 +198,12 @@ export class VoiceSession {
         }
         case "AUDIO":
           if (bargeInActive) break;
-          this.player?.enqueue(message.base64Data, message.pts);
+          player?.enqueue(message.base64Data, message.pts);
           break;
         case "INTERRUPTION":
           bargeInActive = false;
           quietChunks = 0;
-          this.player?.interrupt();
+          player?.interrupt();
           break;
         case "TRANSCRIPT":
           if (message.role === "assistant") {
