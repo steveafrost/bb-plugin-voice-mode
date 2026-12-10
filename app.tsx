@@ -809,16 +809,31 @@ function useSidebarSlot(enabled: boolean): HTMLElement | null {
 function FloatingVoice() {
   const session = useSyncExternalStore(subscribeAll, undockedSession);
   const slot = useSidebarSlot(session !== null);
+  // Read here, not in the pill: this overlay is always mounted, so the setting
+  // is loaded long before a pill shows. Read in the pill, it loaded after the
+  // pill's first paint, and a compact pill drew detailed for a few frames.
+  const settings = useSettings();
   if (!session) return null;
-  if (!slot) return <FloatingPill session={session} placement="floating" />;
-  return createPortal(<FloatingPill session={session} placement="sidebar" />, slot);
+  // Still loading (a session left within moments of bb starting): wait rather
+  // than draw one style and flip. A failed load falls through to detailed.
+  if (!settings.values && settings.isLoading) return null;
+  const detailed = settings.values?.widgetStyle !== "compact";
+  if (!slot) return <FloatingPill session={session} placement="floating" detailed={detailed} />;
+  return createPortal(<FloatingPill session={session} placement="sidebar" detailed={detailed} />, slot);
 }
 
-function FloatingPill({ session, placement }: { session: VoiceSession; placement: "sidebar" | "floating" }) {
+function FloatingPill({
+  session,
+  placement,
+  detailed,
+}: {
+  session: VoiceSession;
+  placement: "sidebar" | "floating";
+  /** The user's widget style; compact when false. */
+  detailed: boolean;
+}) {
   const { phase, muted, caption, agentStatus } = useVoiceState(session);
   const navigate = useBbNavigate();
-  // Detailed unless the user picked compact (also while settings are loading, so it doesn't flip).
-  const detailed = useSettings().values?.widgetStyle !== "compact";
   const micActive = phase === "listening" || phase === "speaking";
   // A session that fails while its thread is off screen says why here (the
   // session clears the error itself after a few seconds).
