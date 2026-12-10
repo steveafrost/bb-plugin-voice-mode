@@ -718,7 +718,9 @@ function ThreadComposerVoice({
  */
 function useSidebarSlot(enabled: boolean): HTMLElement | null {
   const [slot, setSlot] = useState<HTMLElement | null>(null);
-  useEffect(() => {
+  // A layout effect: the first place() below is synchronous, so the pill goes
+  // straight into the sidebar instead of painting once as a floating chip.
+  useLayoutEffect(() => {
     if (!enabled) return;
     let frame = 0;
     let current: HTMLElement | null = null;
@@ -734,6 +736,10 @@ function useSidebarSlot(enabled: boolean): HTMLElement | null {
       resize.disconnect();
       if (body) {
         scoped.observe(body, { childList: true, attributes: true, attributeFilter: ["data-state", "style", "hidden"] });
+        // The body, or a panel around it, can be removed outright; a resize
+        // observer does not report that everywhere, so watch each ancestor's
+        // children (cheap: no subtree).
+        for (let up = body.parentElement; up; up = up.parentElement) scoped.observe(up, { childList: true });
         resize.observe(body);
       } else {
         search.observe(document.body, {
