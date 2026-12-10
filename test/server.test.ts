@@ -72,6 +72,7 @@ async function startSession(options: {
   connectionUrl?: string;
   connectionError?: Error;
   refreshError?: Error;
+  catalogError?: Error;
   latestModelsOnly?: boolean;
   realtimeModels?: Array<{ id: string; name: string; vendor: string; groupLabel?: string }>;
   transcribeModels?: Array<{ id: string; name: string; vendor: string; groupLabel?: string }>;
@@ -121,6 +122,7 @@ async function startSession(options: {
           outputSchema: z.ZodType;
         }) => {
           if (method === "models.list") {
+            if (options.catalogError) throw options.catalogError;
             return outputSchema.parse({
               ...(!options.omitCatalogMetadata ? { scope: input.scope, fetchedAt: Date.now() } : {}),
               ...(options.latestModelsOnly !== undefined ? { latestModelsOnly: options.latestModelsOnly } : {}),
@@ -490,6 +492,19 @@ describe("connection", () => {
     },
   );
 
+  it("falls back to the API key in auto mode when the catalog plugin fails, and not in plugin mode", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => ({ data: [{ id: "gpt-realtime-2" }] }) })));
+    const failing = { connectionPlugin: true, catalogError: new Error("Missing proxy token") };
+    const auto = await startSession({ ...failing, settings: { openaiApiKey: "sk-test" } });
+    expect(await auto.harness.callRpc("models.list", { scope: "realtime" })).toEqual({
+      models: [{ id: "gpt-realtime-2", name: "gpt-realtime-2", vendor: "openai", api: "openai-realtime" }],
+    });
+    const noKey = await startSession(failing);
+    await expect(noKey.harness.callRpc("models.list", { scope: "realtime" })).rejects.toThrow("Missing proxy token");
+    const pluginOnly = await startSession({ ...failing, settings: { connection: "plugin", openaiApiKey: "sk-test" } });
+    await expect(pluginOnly.harness.callRpc("models.list", { scope: "realtime" })).rejects.toThrow("Missing proxy token");
+  });
+
   it("lists OpenAI models for the API key, tagging realtime and GPT-Live ones", async () => {
     vi.stubGlobal(
       "fetch",
@@ -609,7 +624,9 @@ describe("session", () => {
       item: { type: "function_call_output", call_id: "call_1" },
     });
     // The follow-up only reports back; it can't chain more tool calls.
-    expect(upstream.ofType("response.create")).toEqual([{ type: "response.create", response: { tool_choice: "none" } }]);
+    expect(upstream.ofType("response.create")).toEqual([
+      { type: "response.create", event_id: expect.any(String), response: { tool_choice: "none" } },
+    ]);
   });
 
   it("marks spoken messages with [Voice Mode] only when the setting is on", async () => {
@@ -814,7 +831,9 @@ describe("agent turns", () => {
     await harness.emitThreadEvent("thread.active", { thread: thread("active") });
     await harness.emitThreadEvent("thread.idle", { thread: thread("idle"), lastAssistantText: "All 40 tests pass." });
     expect(userTexts(upstream).at(-1)).toMatch(/^\[bb update\] The agent finished.*All 40 tests pass/);
-    expect(upstream.ofType("response.create")).toEqual([{ type: "response.create", response: { tool_choice: "none" } }]);
+    expect(upstream.ofType("response.create")).toEqual([
+      { type: "response.create", event_id: expect.any(String), response: { tool_choice: "none" } },
+    ]);
   });
 
   it("reports a turn that starts and ends between status reads", async () => {
@@ -872,6 +891,42 @@ describe("agent turns", () => {
     expect(upstream.ofType("response.create")).toHaveLength(1);
     upstream.emit({ type: "response.done" });
     expect(upstream.ofType("response.create")).toHaveLength(2);
+  });
+
+  it("retries a refused response.create after the response it raced with ends", async () => {
+    const { harness, upstream } = await liveSession();
+    await harness.emitThreadEvent("thread.active", { thread: thread("active") });
+    await harness.emitThreadEvent("thread.idle", { thread: thread("idle"), lastAssistantText: "Done." });
+    const [create] = upstream.ofType("response.create") as { event_id: string }[];
+    // The server had already started a response for the user's speech.
+    upstream.emit({ type: "response.created" });
+    upstream.emit({ type: "error", error: { code: "conversation_already_has_active_response", event_id: create.event_id } });
+    expect(upstream.ofType("response.create")).toHaveLength(1);
+    upstream.emit({ type: "response.done" });
+    expect(upstream.ofType("response.create")).toHaveLength(2);
+  });
+
+  it("does not stay busy after a response.create the server refused outright", async () => {
+    const { harness, upstream } = await liveSession();
+    await harness.emitThreadEvent("thread.active", { thread: thread("active") });
+    await harness.emitThreadEvent("thread.idle", { thread: thread("idle"), lastAssistantText: "First." });
+    const [create] = upstream.ofType("response.create") as { event_id: string }[];
+    upstream.emit({ type: "error", error: { code: "rate_limit_exceeded", event_id: create.event_id } });
+    // No immediate retry, but the next update is spoken.
+    expect(upstream.ofType("response.create")).toHaveLength(1);
+    await harness.emitThreadEvent("thread.active", { thread: thread("active") });
+    await harness.emitThreadEvent("thread.idle", { thread: thread("idle"), lastAssistantText: "Second." });
+    expect(upstream.ofType("response.create")).toHaveLength(2);
+  });
+
+  it("ignores an unrelated realtime error while a response is pending", async () => {
+    const { harness, upstream } = await liveSession();
+    await harness.emitThreadEvent("thread.active", { thread: thread("active") });
+    await harness.emitThreadEvent("thread.idle", { thread: thread("idle"), lastAssistantText: "First." });
+    upstream.emit({ type: "error", error: { code: "response_cancel_not_active", event_id: "other" } });
+    await harness.emitThreadEvent("thread.active", { thread: thread("active") });
+    await harness.emitThreadEvent("thread.idle", { thread: thread("idle"), lastAssistantText: "Second." });
+    expect(upstream.ofType("response.create")).toHaveLength(1);
   });
 
   it("trims a reply the user talks over after generation finished, but not one already played", async () => {

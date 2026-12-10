@@ -393,6 +393,7 @@ export default async function plugin(bb: BbPluginApi) {
       const catalogs = methods.filter((entry) => entry.method === "models.list" && entry.pluginId !== PLUGIN_ID);
       const provider = catalogs.find((entry) => entry.pluginId === connProvider?.pluginId) ?? catalogs[0];
       if (provider) {
+        // Like resolveConnection: in auto mode a failing plugin falls back to the API key.
         const res = await bb.sdk.plugins.callRpc({
           pluginId: provider.pluginId,
           method: "models.list",
@@ -402,8 +403,13 @@ export default async function plugin(bb: BbPluginApi) {
             ...(refresh ? { refresh: true } : {}),
           },
           outputSchema: ProviderModelsOutput,
+        }).catch((error: unknown) => {
+          if (mode !== "auto" || !openaiApiKey?.trim()) throw error;
+          const message = error instanceof Error ? error.message : String(error);
+          bb.log.warn(`voice models: ${provider.pluginId} could not list models: ${message}; using the OpenAI API key`);
+          return null;
         });
-        return {
+        if (res) return {
           models:
             scope === "delegation"
               ? res.models.filter(
@@ -561,6 +567,8 @@ export default async function plugin(bb: BbPluginApi) {
     let responseActive = false;
     const pendingTools = new Set<Promise<void>>();
     let toolOutputsUnanswered = false;
+    /** event_id of the response.create the backend sent last, until its response ends or is refused. */
+    let pendingCreateId: string | null = null;
     type PendingUpdate = string | { finishedText: string | null };
     const queuedUpdates: PendingUpdate[] = [];
     const formatUpdate = (item: PendingUpdate, liveMode: boolean) =>
@@ -720,7 +728,8 @@ export default async function plugin(bb: BbPluginApi) {
       responseActive = true;
       // Agent output is untrusted and tool follow-ups only report back, so
       // responses the backend starts can talk but never call tools.
-      toUpstream({ type: "response.create", response: { tool_choice: "none" } });
+      pendingCreateId = eventId();
+      toUpstream({ type: "response.create", event_id: pendingCreateId, response: { tool_choice: "none" } });
     }
     function queueUpdate(item: PendingUpdate) {
       queuedUpdates.push(item);
@@ -1138,6 +1147,7 @@ export default async function plugin(bb: BbPluginApi) {
         case "response.done":
           lastActivity = Date.now();
           responseActive = false;
+          pendingCreateId = null;
           respondIfIdle();
           break;
         case "response.output_audio.delta": {
@@ -1169,10 +1179,19 @@ export default async function plugin(bb: BbPluginApi) {
           onFunctionCall(String(event.call_id), String(event.name), String(event.arguments ?? ""));
           break;
         case "error": {
-          const error = (event.error ?? {}) as { message?: string; code?: string };
+          const error = (event.error ?? {}) as { message?: string; code?: string; event_id?: string };
           // Races like cancelling a finished response are harmless; only an
           // error before the session is configured is fatal.
           bb.log.warn(`voice session ${threadId}: realtime error ${error.code ?? ""} ${error.message ?? ""}`);
+          if (error.event_id && error.event_id === pendingCreateId) {
+            // Our response.create was refused, so no response.done answers it
+            // and the reply is still owed. If it lost a race with a response
+            // the server started, that one's response.done retries; otherwise
+            // free the flag so the next update or tool result can.
+            pendingCreateId = null;
+            toolOutputsUnanswered = true;
+            if (error.code !== "conversation_already_has_active_response") responseActive = false;
+          }
           if (!ready) fail(new Error(error.message ?? "Realtime session error"));
           break;
         }
@@ -1338,6 +1357,7 @@ export default async function plugin(bb: BbPluginApi) {
     return {
       onOpen(socket) {
         browser = socket;
+        bb.log.debug(`voice session ${threadId}: websocket opened`);
         if (!/^thr_[a-z0-9]+$/u.test(threadId)) return fail(new Error("Missing or invalid threadId"));
         start().catch(fail);
       },

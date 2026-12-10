@@ -11,12 +11,15 @@ const thread = (key: string, over: Partial<CompactComposer> = {}): CompactCompos
 });
 
 describe("planCompactHosts", () => {
-  it("pairs one host per compact form, in composer order", () => {
-    const hosts = planCompactHosts([thread("a"), thread("b")], 2);
-    expect(hosts).toEqual([
-      { key: "a", threadId: "thr_a", canStart: true, compactIndex: 0, compactCount: 2 },
-      { key: "b", threadId: "thr_b", canStart: true, compactIndex: 1, compactCount: 2 },
+  it("pairs the one compact thread composer with the one compact form", () => {
+    expect(planCompactHosts([thread("a")], 1)).toEqual([
+      { key: "a", threadId: "thr_a", canStart: true, compactIndex: 0, compactCount: 1 },
     ]);
+  });
+
+  it("renders nothing for two compact thread composers: list order is not DOM order", () => {
+    expect(planCompactHosts([thread("a"), thread("b")], 2)).toBeNull();
+    expect(planCompactHosts([thread("b"), thread("a")], 2)).toBeNull();
   });
 
   it("renders nothing when no composer is compact", () => {
@@ -60,11 +63,10 @@ describe("planCompactHosts", () => {
   });
 
   it("canStart needs an empty composer that is not running", () => {
-    const hosts = planCompactHosts(
-      [thread("a"), thread("b", { isEmpty: false }), thread("c", { isRunning: true })],
-      3,
-    );
-    expect(hosts?.map((host) => host.canStart)).toEqual([true, false, false]);
+    const canStart = (over: Partial<CompactComposer>) => planCompactHosts([thread("a", over)], 1)?.[0]?.canStart;
+    expect(canStart({})).toBe(true);
+    expect(canStart({ isEmpty: false })).toBe(false);
+    expect(canStart({ isRunning: true })).toBe(false);
   });
 });
 

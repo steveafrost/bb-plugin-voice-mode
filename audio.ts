@@ -145,6 +145,15 @@ type EngineOutput =
   | { t: "stats"; id: number; stats: PlaybackStats };
 type Sink = { post(message: EngineInput): void; close(): void };
 
+/**
+ * A context made outside a user gesture (ours are made on the socket's READY,
+ * after the click) can start suspended under a browser's autoplay policy. Ask
+ * it to run; a context that already runs is left alone.
+ */
+function wake(ctx: AudioContext) {
+  if (ctx.state === "suspended") void ctx.resume().catch(() => undefined);
+}
+
 /** Plays PCM through an adaptive jitter buffer and can drop everything queued. */
 export class Player {
   private readonly ctx: AudioContext;
@@ -163,6 +172,7 @@ export class Player {
 
   constructor(sampleRate: number) {
     this.ctx = new AudioContext({ sampleRate });
+    wake(this.ctx);
     this.ready = this.init();
   }
 
@@ -281,6 +291,8 @@ export class Player {
    * samples; empty audio with a pts marks the start of a silent stretch.
    */
   enqueue(base64: string, pts?: number) {
+    // Again here: by now the mic is capturing, which lets a blocked context start.
+    if (!this.closed) wake(this.ctx);
     const p = typeof pts === "number" && Number.isSafeInteger(pts) && pts >= 0 ? pts : null;
     if (!base64) {
       if (p !== null) this.post({ t: "end", p });
@@ -385,31 +397,42 @@ export async function startMic(sampleRate: number, isMuted: () => boolean, onChu
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
   });
-  const ctx = new AudioContext({ sampleRate });
-  const source = ctx.createMediaStreamSource(stream);
-  const processor = await createCaptureNode(ctx, (input) => {
-    const pcm = new Int16Array(input.length);
-    if (isMuted()) {
-      onChunk(base64FromInt16(pcm), 0);
-      return;
-    }
-    let energy = 0;
-    for (let i = 0; i < input.length; i++) {
-      const s = Math.max(-1, Math.min(1, input[i]));
-      energy += s * s;
-      pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-    }
-    onChunk(base64FromInt16(pcm), Math.sqrt(energy / input.length));
-  });
-  const sink = ctx.createGain();
-  sink.gain.value = 0;
-  source.connect(processor);
-  processor.connect(sink);
-  sink.connect(ctx.destination);
+  // Past this point the mic is captured: release it if the rest of the setup fails.
+  let ctx: AudioContext | null = null;
+  let processor: Awaited<ReturnType<typeof createCaptureNode>>;
+  try {
+    ctx = new AudioContext({ sampleRate });
+    wake(ctx);
+    const source = ctx.createMediaStreamSource(stream);
+    processor = await createCaptureNode(ctx, (input) => {
+      const pcm = new Int16Array(input.length);
+      if (isMuted()) {
+        onChunk(base64FromInt16(pcm), 0);
+        return;
+      }
+      let energy = 0;
+      for (let i = 0; i < input.length; i++) {
+        const s = Math.max(-1, Math.min(1, input[i]));
+        energy += s * s;
+        pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      }
+      onChunk(base64FromInt16(pcm), Math.sqrt(energy / input.length));
+    });
+    const sink = ctx.createGain();
+    sink.gain.value = 0;
+    source.connect(processor);
+    processor.connect(sink);
+    sink.connect(ctx.destination);
+  } catch (error) {
+    stream.getTracks().forEach((track) => track.stop());
+    await ctx?.close().catch(() => undefined);
+    throw error;
+  }
+  const capture = ctx;
   return async () => {
     processor.stop();
     stream.getTracks().forEach((track) => track.stop());
-    await ctx.close().catch(() => undefined);
+    await capture.close().catch(() => undefined);
   };
 }
 
