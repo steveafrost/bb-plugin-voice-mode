@@ -527,8 +527,14 @@ function useSendButtonLook(ref: React.RefObject<HTMLElement | null>) {
     observer.observe(document.head, { childList: true, subtree: true });
     // Touch layouts size send differently (h-10); follow viewport changes too.
     window.addEventListener("resize", read);
+    // bb also restyles send by the composer's own width (container queries),
+    // e.g. when a split or the sidebar narrows it without a window resize.
+    const form = ref.current?.closest("form");
+    const resize = form ? new ResizeObserver(read) : null;
+    if (form) resize?.observe(form);
     return () => {
       observer.disconnect();
+      resize?.disconnect();
       window.removeEventListener("resize", read);
     };
   }, [ref]);
