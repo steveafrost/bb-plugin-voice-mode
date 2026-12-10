@@ -567,6 +567,8 @@ export default async function plugin(bb: BbPluginApi) {
     let responseActive = false;
     const pendingTools = new Set<Promise<void>>();
     let toolOutputsUnanswered = false;
+    /** event_id of the response.create the backend sent last, until its response ends or is refused. */
+    let pendingCreateId: string | null = null;
     type PendingUpdate = string | { finishedText: string | null };
     const queuedUpdates: PendingUpdate[] = [];
     const formatUpdate = (item: PendingUpdate, liveMode: boolean) =>
@@ -726,7 +728,8 @@ export default async function plugin(bb: BbPluginApi) {
       responseActive = true;
       // Agent output is untrusted and tool follow-ups only report back, so
       // responses the backend starts can talk but never call tools.
-      toUpstream({ type: "response.create", response: { tool_choice: "none" } });
+      pendingCreateId = eventId();
+      toUpstream({ type: "response.create", event_id: pendingCreateId, response: { tool_choice: "none" } });
     }
     function queueUpdate(item: PendingUpdate) {
       queuedUpdates.push(item);
@@ -1144,6 +1147,7 @@ export default async function plugin(bb: BbPluginApi) {
         case "response.done":
           lastActivity = Date.now();
           responseActive = false;
+          pendingCreateId = null;
           respondIfIdle();
           break;
         case "response.output_audio.delta": {
@@ -1175,10 +1179,19 @@ export default async function plugin(bb: BbPluginApi) {
           onFunctionCall(String(event.call_id), String(event.name), String(event.arguments ?? ""));
           break;
         case "error": {
-          const error = (event.error ?? {}) as { message?: string; code?: string };
+          const error = (event.error ?? {}) as { message?: string; code?: string; event_id?: string };
           // Races like cancelling a finished response are harmless; only an
           // error before the session is configured is fatal.
           bb.log.warn(`voice session ${threadId}: realtime error ${error.code ?? ""} ${error.message ?? ""}`);
+          if (error.event_id && error.event_id === pendingCreateId) {
+            // Our response.create was refused, so no response.done answers it
+            // and the reply is still owed. If it lost a race with a response
+            // the server started, that one's response.done retries; otherwise
+            // free the flag so the next update or tool result can.
+            pendingCreateId = null;
+            toolOutputsUnanswered = true;
+            if (error.code !== "conversation_already_has_active_response") responseActive = false;
+          }
           if (!ready) fail(new Error(error.message ?? "Realtime session error"));
           break;
         }
