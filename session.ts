@@ -7,6 +7,8 @@ import { BARGE_IN_CHUNKS, BARGE_IN_RMS, Player, startMic } from "./audio";
 
 const PLUGIN_ID = "voice-mode";
 const BARGE_IN_QUIET_CHUNKS = 2;
+/** How long an error stays up before it clears itself. */
+export const ERROR_DISMISS_MS = 6000;
 
 export type Phase = "off" | "connecting" | "listening" | "speaking" | "error";
 
@@ -39,6 +41,9 @@ export class VoiceSession {
   private runs = 0;
   /** The run that holds the session, from the first line of start() until it ends; 0 when none. */
   private owner = 0;
+  // Held here, not in the pill: an error must time out even when no pill for
+  // this thread is mounted, or it shows stale on the next visit.
+  private errorTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(readonly threadId: string) {}
 
@@ -85,6 +90,8 @@ export class VoiceSession {
   }
 
   dismissError() {
+    if (this.errorTimer) clearTimeout(this.errorTimer);
+    this.errorTimer = null;
     if (this.state.phase === "error") this.set({ phase: "off", caption: "" });
   }
 
@@ -105,6 +112,8 @@ export class VoiceSession {
     this.owner = run;
     for (const other of sessions.values()) if (other !== this) await other.stop();
     if (this.owner !== run) return;
+    if (this.errorTimer) clearTimeout(this.errorTimer);
+    this.errorTimer = null;
     this.set({ phase: "connecting", caption: "", agentStatus: null, muted: false });
     const ws = new WebSocket(sessionUrl(this.threadId));
     let stopMic: (() => Promise<void>) | null = null;
@@ -134,6 +143,7 @@ export class VoiceSession {
       if (this.runs !== run) return;
       this.micLevel = 0;
       this.set({ phase: next, muted: false, ...(next === "off" ? { caption: "" } : {}) });
+      if (next === "error") this.errorTimer = setTimeout(() => this.dismissError(), ERROR_DISMISS_MS);
     };
     const teardown = () => cleanup("off");
     this.teardown = teardown;
@@ -268,12 +278,18 @@ export function subscribeAll(listener: () => void) {
   return () => void allListeners.delete(listener);
 }
 
-/** The session to show in the floating pill: live, but no composer of its thread on screen. */
+/**
+ * The session to show in the floating pill: live, or just failed, with no
+ * composer of its thread on screen. A live one wins over another thread's error.
+ */
 export function undockedSession(): VoiceSession | null {
+  let failed: VoiceSession | null = null;
   for (const session of sessions.values()) {
-    if (isLive(session.state.phase) && !session.docked) return session;
+    if (session.docked) continue;
+    if (isLive(session.state.phase)) return session;
+    if (session.state.phase === "error") failed ??= session;
   }
-  return null;
+  return failed;
 }
 
 export function sessionFor(threadId: string): VoiceSession {

@@ -34,7 +34,6 @@ const LABELS: Record<Phase, string> = {
   speaking: "Speaking",
   error: "Voice mode error",
 };
-const ERROR_DISMISS_MS = 6000;
 
 const cn = (...classes: (string | false | null | undefined)[]) => classes.filter(Boolean).join(" ");
 
@@ -310,12 +309,6 @@ function VoicePill({
   const pill = useRef<HTMLDivElement>(null);
   useSlidingWidth(pill, session, state.phase !== "off");
   useSlideClosed(pill, session, closing && state.phase === "off", toStart, onClosed);
-
-  useEffect(() => {
-    if (phase !== "error") return;
-    const timer = setTimeout(() => session.dismissError(), ERROR_DISMISS_MS);
-    return () => clearTimeout(timer);
-  }, [phase, session]);
 
   if (phase === "off") return null;
   const micActive = phase === "listening" || phase === "speaking";
@@ -788,11 +781,14 @@ function FloatingPill({ session, placement }: { session: VoiceSession; placement
   // Detailed unless the user picked compact (also while settings are loading, so it doesn't flip).
   const detailed = useSettings().values?.widgetStyle !== "compact";
   const micActive = phase === "listening" || phase === "speaking";
-  const status = muted && micActive ? "Muted" : LABELS[phase];
+  // A session that fails while its thread is off screen says why here (the
+  // session clears the error itself after a few seconds).
+  const failed = phase === "error";
+  const status = failed ? caption || "Voice error" : muted && micActive ? "Muted" : LABELS[phase];
   const detail = [agentStatus ? `Agent: ${agentStatus}` : "", caption].filter(Boolean).join("\n");
   const statusRow = (
     <span role="status" aria-live="polite" className="inline-flex min-w-0 items-center gap-2">
-      <LevelWave session={session} phase={phase} muted={muted && micActive} />
+      {failed ? <Glyph name="alert" className="size-4 shrink-0" /> : <LevelWave session={session} phase={phase} muted={muted && micActive} />}
       <span className="truncate text-xs font-medium text-foreground/80">{status}</span>
     </span>
   );
@@ -826,9 +822,9 @@ function FloatingPill({ session, placement }: { session: VoiceSession; placement
       ) : null}
       <button
         type="button"
-        aria-label="End voice mode"
-        title="End voice mode"
-        onClick={() => void session.stop()}
+        aria-label={failed ? "Dismiss voice mode error" : "End voice mode"}
+        title={failed ? "Dismiss" : "End voice mode"}
+        onClick={() => void (failed ? session.dismissError() : session.stop())}
         className={DOCK_BUTTON_IDLE}
       >
         {/* Lucide's x fills only the middle half of its box; 24px matches the 20px mic optically. */}
@@ -845,7 +841,13 @@ function FloatingPill({ session, placement }: { session: VoiceSession; placement
         "voice-mode-floating border border-border/60 bg-background",
         detailed ? "flex flex-col rounded-xl p-1" : "inline-flex h-10 items-center gap-1 rounded-full px-1",
         placement === "sidebar" ? "w-full" : "fixed bottom-4 left-4 z-50 max-w-72 shadow-lg",
-        muted && micActive ? "text-muted-foreground" : phase === "speaking" ? "text-sky-500" : "text-foreground",
+        failed
+          ? "text-destructive"
+          : muted && micActive
+            ? "text-muted-foreground"
+            : phase === "speaking"
+              ? "text-sky-500"
+              : "text-foreground",
       )}
     >
       {detailed ? (

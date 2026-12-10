@@ -1,7 +1,7 @@
 // Start, stop and cleanup overlap in real use: closing an AudioContext takes
 // time, and a double click or click plus shortcut calls start() twice.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { sessionFor, stopAllSessions } from "../session";
+import { ERROR_DISMISS_MS, sessionFor, stopAllSessions, undockedSession } from "../session";
 
 const audio = vi.hoisted(() => ({ startMic: vi.fn(), closeMs: 20 }));
 
@@ -132,4 +132,48 @@ it("keeps a restarted session's state when the previous run finishes its cleanup
   await session.stop();
   expect(next.readyState).toBe(3);
   expect(session.state.phase).toBe("off");
+});
+
+it("shows an error with no composer on screen, then clears it without a pill mounted", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const session = sessionFor("thr_race_f");
+    void session.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const [socket] = socketsFor("thr_race_f");
+    void socket.onmessage({ data: JSON.stringify({ type: "ERROR", message: "Missing OpenAI API key" }) });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.state).toMatchObject({ phase: "error", caption: "Missing OpenAI API key" });
+    expect(undockedSession()).toBe(session);
+
+    // A composer of its thread on screen shows the error itself.
+    const release = session.retain();
+    expect(undockedSession()).toBeNull();
+    release();
+
+    await vi.advanceTimersByTimeAsync(ERROR_DISMISS_MS - 1);
+    expect(session.state.phase).toBe("error");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(session.state).toMatchObject({ phase: "off", caption: "" });
+    expect(undockedSession()).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("does not let an old error's timer clear a session that was restarted", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const session = sessionFor("thr_race_g");
+    void session.start();
+    await vi.advanceTimersByTimeAsync(0);
+    void socketsFor("thr_race_g")[0].onmessage({ data: JSON.stringify({ type: "ERROR", message: "boom" }) });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.state.phase).toBe("error");
+    void session.start();
+    await vi.advanceTimersByTimeAsync(ERROR_DISMISS_MS);
+    expect(session.state.phase).toBe("connecting");
+  } finally {
+    vi.useRealTimers();
+  }
 });
