@@ -9,12 +9,13 @@ Talk to a thread's agent hands-free, the way ChatGPT and Codex voice work.
 
 ## Setup
 
-Install a plugin that provides realtime connections (for example, a company AI proxy plugin) and leave **Connection** on auto. That plugin picks the model. Or add an OpenAI API key, which talks to OpenAI directly, and pick the model in Voice Mode's settings. You always pick the voice here.
+Install a plugin that provides realtime connections (for example, a company AI proxy plugin) and leave **Connection mode** on Automatic. That plugin picks the model. Or add an OpenAI API key under **Connection**, which talks to OpenAI directly, and pick the model under **Models**. You always pick the voice here. The Connection section says which one a session would use.
 
-Voice Mode supports `gpt-realtime-*` and GPT-Live (`gpt-live-*`) models. GPT-Live hands tool calls to an OpenAI Responses model. Leave **Delegation backend model** on Auto, or pick one in the settings.
+Voice Mode supports `gpt-realtime-*` and GPT-Live (`gpt-live-*`) models. GPT-Live hands tool calls to an OpenAI Responses model. Leave **Delegation backend model** on Auto, or pick one under **Advanced model overrides**.
 
 ## Notes
 
 - While a session is on, the realtime provider gets your mic audio, the thread title, and the agent's messages. It receives the latest message at start, then the first 2,500 characters of each reply. Sessions end after 5 idle minutes (20 while the agent works) and after 30 minutes regardless.
-- By default, your words reach the agent as transcribed. Set **What gets sent to the agent** to rewritten to have the voice model write the request instead. Either way, it forwards at most one message per thing you say. Voice Mode treats agent replies as data, so the voice model cannot act on them. An option marks spoken messages with `[Voice Mode]`. It is off by default.
+- By default, your words reach the agent as transcribed. Set **Messages to agent** to Rewritten to have the voice model write the request instead. Either way, it forwards at most one message per thing you say. Voice Mode treats agent replies as data, so the voice model cannot act on them. **Tag spoken messages** marks them with `[Voice Mode]`. It is off by default.
+- Every setting is also on the command line: `bb voice-mode config`. The OpenAI API key is kept in a file only your user can read on the bb host and is never shown again.
 - bb has no plugin slot for the send button or mic, so the plugin relies on bb's composer markup. If a bb update changes that markup, the waveform falls back to sitting beside bb's buttons instead of replacing send. A bb update never affects bb's own send and dictation.
