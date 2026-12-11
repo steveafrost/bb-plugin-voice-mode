@@ -37,6 +37,7 @@
     "better-sqlite3": "^12.11.1",
     "cron-parser": "^5.10.2",
     "hono": "^4.13.16",
+    "jsdom": "^31.1.0",
     "typescript": "^5.7.0",
     "vitest": "^4.1.11",
     "react": "^19.3.0",
