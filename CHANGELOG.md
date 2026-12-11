@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.8
 
-Fixes from a bug hunt against bb 0.52.
+Fixes from a bug hunt against bb 0.52 (#17).
 
 - Float the away-from-thread pill when the sidebar is collapsed. bb keeps a collapsed sidebar in the DOM at full width (inert and invisible in Rail mode, off the left edge in List mode), and the pill was placed inside it, out of sight and out of reach, while the session kept listening.
 - Put the pill above the sidebar footer in List mode, where the footer is part of the sidebar body, instead of below Settings.
