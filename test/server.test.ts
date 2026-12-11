@@ -60,7 +60,7 @@ function say(upstream: FakeUpstream, itemId: string, transcript: string | null =
   }
 }
 
-async function startSession(options: {
+interface SessionOptions {
   settings?: Record<string, string | boolean>;
   realtimeModel?: string;
   transcribeModel?: string;
@@ -88,7 +88,10 @@ async function startSession(options: {
   catalogPlugins?: string[];
   omitCatalogMetadata?: boolean;
   strictConnectionInput?: "rpc" | "zod";
-}) {
+}
+
+/** A loaded plugin with its model picks saved, and no voice session open yet. */
+async function createHost(options: SessionOptions) {
   const { bb, harness } = createFakePluginHost({
     pluginId: "voice-mode",
     settings: options.settings ?? {},
@@ -167,6 +170,11 @@ async function startSession(options: {
       delegationModel: options.delegationModel ?? "",
     });
   }
+  return { bb, harness };
+}
+
+async function startSession(options: SessionOptions) {
+  const { bb, harness } = await createHost(options);
   const browser = await harness.experimental_openWebSocket(`/session?threadId=${THREAD}`);
   await flush();
   const toBrowser = () => browser.sent.map((m) => JSON.parse(String(m)) as Record<string, unknown>);
@@ -752,6 +760,151 @@ describe("session", () => {
   });
 });
 
+describe("teardown", () => {
+  type Handlers = {
+    onOpen(socket: unknown): void;
+    onMessage(socket: unknown, data: string): void;
+    onClose(socket: unknown, event: { code: number; reason: string }): void;
+  };
+  /** The route's handlers, to drive with a browser socket the harness cannot fake (one that throws). */
+  async function rawSession(options: SessionOptions = {}) {
+    const { harness } = await createHost({ settings: { openaiApiKey: "sk-test" }, ...options });
+    const route = harness.registrations.websocketRoutes.find((candidate) => candidate.path === "/session")!;
+    const url = new URL(`http://plugin.test/session?threadId=${THREAD}`);
+    const request = new Request(url);
+    const connect = () => route.handler({ request, url, headers: request.headers } as never) as unknown as Handlers;
+    return { harness, connect };
+  }
+  /** Open the upstream socket and reach READY. */
+  async function goLive(handlers: Handlers, socket: unknown) {
+    handlers.onOpen(socket);
+    await flush();
+    const upstream = FakeUpstream.last!;
+    upstream.open();
+    upstream.emit({ type: "session.updated" });
+    return upstream;
+  }
+  const closing = () => ({
+    send: vi.fn(() => {
+      throw new Error("WebSocket is not open: readyState 2 (CLOSING)");
+    }),
+    close: vi.fn(() => {
+      throw new Error("WebSocket is not open: readyState 2 (CLOSING)");
+    }),
+  });
+
+  it("closes the upstream socket and stops its timer when the browser socket throws on send and close", async () => {
+    const clear = vi.spyOn(globalThis, "clearInterval");
+    const start = vi.spyOn(globalThis, "setInterval");
+    try {
+      const { connect } = await rawSession();
+      const socket = closing();
+      const handlers = connect();
+      const upstream = await goLive(handlers, socket);
+      const timer = start.mock.results.at(-1)!.value as NodeJS.Timeout;
+      expect(() => handlers.onMessage(socket, JSON.stringify({ type: "END" }))).not.toThrow();
+      expect(socket.send).toHaveBeenCalled();
+      expect(upstream.closeCodes).toEqual([1000]);
+      expect(clear).toHaveBeenCalledWith(timer);
+      expect(socket.close).toHaveBeenCalledWith(1000);
+    } finally {
+      clear.mockRestore();
+      start.mockRestore();
+    }
+  });
+
+  it("closes the upstream socket when reporting a failure to a closing browser socket throws", async () => {
+    const { connect } = await rawSession();
+    const socket = closing();
+    const upstream = await goLive(connect(), socket);
+    // fail(): an ERROR for the browser, then the same teardown.
+    expect(() => upstream.onerror?.()).not.toThrow();
+    expect(socket.send).toHaveBeenCalledWith(expect.stringContaining('"type":"ERROR"'));
+    expect(upstream.closeCodes).toEqual([1000]);
+    expect(socket.close).toHaveBeenCalledWith(1000);
+  });
+
+  it("does not send to a browser socket that says it is no longer open", async () => {
+    const { connect } = await rawSession();
+    const socket = { readyState: 1, send: vi.fn(), close: vi.fn() };
+    const handlers = connect();
+    const upstream = await goLive(handlers, socket);
+    expect(socket.send).toHaveBeenCalled();
+    socket.send.mockClear();
+    socket.readyState = 2;
+    upstream.emit({ type: "input_audio_buffer.speech_started" });
+    handlers.onMessage(socket, JSON.stringify({ type: "END" }));
+    expect(socket.send).not.toHaveBeenCalled();
+    expect(upstream.closeCodes).toEqual([1000]);
+    expect(socket.close).toHaveBeenCalledWith(1000);
+  });
+
+  it("starts the idle timer when the socket opens, unreferenced, and not before", async () => {
+    const start = vi.spyOn(globalThis, "setInterval");
+    const clear = vi.spyOn(globalThis, "clearInterval");
+    try {
+      const { connect } = await rawSession();
+      const handlers = connect();
+      // A connection that never opens leaves nothing behind.
+      expect(start).not.toHaveBeenCalled();
+      const socket = { readyState: 1, send: vi.fn(), close: vi.fn() };
+      handlers.onOpen(socket);
+      expect(start).toHaveBeenCalledTimes(1);
+      const timer = start.mock.results[0]!.value as NodeJS.Timeout;
+      expect(timer.hasRef()).toBe(false);
+      await flush();
+      handlers.onClose(socket, { code: 1000, reason: "" });
+      expect(clear).toHaveBeenCalledWith(timer);
+    } finally {
+      start.mockRestore();
+      clear.mockRestore();
+    }
+  });
+
+  it("drops a thread's watcher set once its last session ends", async () => {
+    const { connect } = await rawSession();
+    const socket = { readyState: 1, send: vi.fn(), close: vi.fn() };
+    const handlers = connect();
+    await goLive(handlers, socket);
+    // The watcher registry is private: watch for an emptied Set leaving a Map under this thread's id.
+    const emptied: unknown[] = [];
+    const original = Map.prototype.delete;
+    const spy = vi.spyOn(Map.prototype, "delete").mockImplementation(function (this: Map<unknown, unknown>, key) {
+      const value = this.get(key);
+      if (value instanceof Set && value.size === 0) emptied.push(key);
+      return original.call(this, key);
+    });
+    try {
+      handlers.onClose(socket, { code: 1000, reason: "" });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(emptied).toEqual([THREAD]);
+  });
+});
+
+describe("settings changes", () => {
+  const CHANNEL = "voice-mode:connection-settings";
+  const signals = (harness: Awaited<ReturnType<typeof createHost>>["harness"]) =>
+    harness.realtimeSignals.filter((signal) => signal.channel === CHANNEL);
+
+  it("tells the settings page when the connection or the API key changes, never what the key is", async () => {
+    const { harness } = await createHost({ settings: { openaiApiKey: "sk-old" } });
+    expect(signals(harness)).toHaveLength(0);
+    await harness.setSettings({ openaiApiKey: "sk-new-secret" });
+    expect(signals(harness)).toHaveLength(1);
+    await harness.setSettings({ connection: "plugin" });
+    expect(signals(harness)).toHaveLength(2);
+    expect(JSON.stringify(harness.realtimeSignals)).not.toContain("sk-");
+  });
+
+  it("stays quiet for settings the model lists do not depend on", async () => {
+    const { harness } = await createHost({});
+    await harness.setSettings({ voice: "cedar", widgetStyle: "compact" });
+    expect(signals(harness)).toHaveLength(0);
+  });
+});
+
 describe("agent turns", () => {
   async function liveSession(options: Parameters<typeof startSession>[0] = {}) {
     const session = await startSession({ settings: { openaiApiKey: "sk-test" }, ...options });
@@ -858,6 +1011,8 @@ describe("agent turns", () => {
     try {
       const { harness, upstream, toBrowser } = await liveSession();
       await harness.emitThreadEvent("thread.active", { thread: thread("active") });
+      // The question stays open: the session asks bb before it gives up on the turn.
+      harness.sdk.stub("threads.interactions.list", async () => [{ id: "int_1" }] as never);
       await harness.emitThreadEvent("interaction.pending", { thread: thread("active"), interaction: {} as never });
       expect(userTexts(upstream).at(-1)).toMatch(/answer it in bb/);
       expect(toBrowser()).toContainEqual({ type: "AGENT_STATUS", status: "waiting for you" });
@@ -875,6 +1030,197 @@ describe("agent turns", () => {
     await flush();
     const output = (upstream.ofType("conversation.item.create") as { item: { call_id?: string; output?: string } }[]).find((m) => m.item.call_id === "s");
     expect(output!.item.output).toMatch(/waiting for the user/);
+  });
+
+  describe("a question the user answers in bb (no event, and the thread stays active)", () => {
+    const outputOf = (upstream: FakeUpstream, callId: string) =>
+      (upstream.ofType("conversation.item.create") as { item: { call_id?: string; output?: string } }[]).find(
+        (m) => m.item.call_id === callId,
+      )?.item.output;
+    const statuses = (toBrowser: () => Record<string, unknown>[]) =>
+      toBrowser()
+        .filter((m) => m.type === "AGENT_STATUS")
+        .map((m) => m.status);
+    /** A running turn that stops on a question, which `answered()` then answers in bb. */
+    async function blockedSession() {
+      const session = await liveSession();
+      const { harness } = session;
+      let open: unknown[] = [{ id: "int_1" }];
+      harness.sdk.stub("threads.interactions.list", async () => open as never);
+      await harness.emitThreadEvent("thread.active", { thread: thread("active") });
+      await harness.emitThreadEvent("interaction.pending", { thread: thread("active"), interaction: {} as never });
+      session.upstream.emit({ type: "response.done" });
+      return { ...session, answered: () => void (open = []) };
+    }
+
+    it("holds the session open for the working agent again, and says so in the pill", async () => {
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+      try {
+        const { toBrowser, answered } = await blockedSession();
+        expect(statuses(toBrowser).at(-1)).toBe("waiting for you");
+        answered();
+        await vi.advanceTimersByTimeAsync(6 * 60_000);
+        expect(toBrowser().some((m) => m.type === "ENDED")).toBe(false);
+        expect(statuses(toBrowser).at(-1)).toBe("active");
+        // Once, not on every idle check.
+        expect(statuses(toBrowser).filter((status) => status === "active")).toHaveLength(2);
+        // The agent wait still ends: 20 quiet minutes.
+        await vi.advanceTimersByTimeAsync(15 * 60_000);
+        expect(toBrowser().some((m) => m.type === "ENDED")).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("asks bb once when idle checks overlap a slow read", async () => {
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+      try {
+        const { harness, toBrowser } = await blockedSession();
+        let release!: (value: unknown[]) => void;
+        const reads = vi.fn(() => new Promise<unknown[]>((resolve) => (release = resolve)));
+        harness.sdk.stub("threads.interactions.list", reads as never);
+        // Three idle checks pass while the first read is still out.
+        await vi.advanceTimersByTimeAsync(5 * 60_000 + 30_000);
+        expect(reads).toHaveBeenCalledTimes(1);
+        expect(toBrowser().some((m) => m.type === "ENDED")).toBe(false);
+        release([{ id: "int_1" }]);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(toBrowser().filter((m) => m.type === "ENDED")).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps a blocked turn from holding the session when bb cannot say whether it was answered", async () => {
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+      try {
+        const { harness, toBrowser } = await blockedSession();
+        harness.sdk.stub("threads.interactions.list", async () => {
+          throw new Error("bb is busy");
+        });
+        await vi.advanceTimersByTimeAsync(5 * 60_000 + 15_000);
+        expect(toBrowser().some((m) => m.type === "ENDED")).toBe(true);
+        expect(statuses(toBrowser).at(-1)).toBe("waiting for you");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("drops a read that a new question overtook", async () => {
+      const { harness, upstream, toBrowser } = await blockedSession();
+      let release!: (value: unknown[]) => void;
+      harness.sdk.stub("threads.interactions.list", (() => new Promise<unknown[]>((resolve) => (release = resolve))) as never);
+      say(upstream, "u1", "also check the tests");
+      upstream.emit({ type: "response.function_call_arguments.done", call_id: "send", name: "send_to_agent", arguments: "{}" });
+      await flush();
+      // The answer to the first question and a second question land during the read.
+      await harness.emitThreadEvent("interaction.pending", { thread: thread("active"), interaction: {} as never });
+      release([]);
+      await flush();
+      expect(outputOf(upstream, "send")).toMatch(/^Queued/);
+      expect(statuses(toBrowser).at(-1)).toBe("waiting for you");
+    });
+
+    it("tells the model a new message is queued only while the question is still open", async () => {
+      const { upstream, toBrowser, answered } = await blockedSession();
+      say(upstream, "u1", "also check the tests");
+      upstream.emit({ type: "response.function_call_arguments.done", call_id: "queued", name: "send_to_agent", arguments: "{}" });
+      await flush();
+      expect(outputOf(upstream, "queued")).toMatch(/^Queued\. The agent is waiting on a question in bb/);
+      expect(statuses(toBrowser).at(-1)).toBe("waiting for you");
+
+      answered();
+      say(upstream, "u2", "and the linter");
+      upstream.emit({ type: "response.function_call_arguments.done", call_id: "sent", name: "send_to_agent", arguments: "{}" });
+      await flush();
+      expect(outputOf(upstream, "sent")).toMatch(/^Sent to the agent/);
+      expect(statuses(toBrowser).at(-1)).toBe("active");
+    });
+
+    it("clears the block from get_agent_status, and sets it when a question is open", async () => {
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+      try {
+        const { harness, upstream, toBrowser, answered } = await blockedSession();
+        harness.sdk.stub("threads.get", async () => ({ status: "active", title: "Fix the build" }) as never);
+        answered();
+        upstream.emit({ type: "response.function_call_arguments.done", call_id: "s1", name: "get_agent_status", arguments: "{}" });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(outputOf(upstream, "s1")).toMatch(/^Agent status: active\. Work is still in progress/);
+        expect(statuses(toBrowser).at(-1)).toBe("active");
+        // No longer blocked, so the working agent holds the session past five idle minutes.
+        upstream.emit({ type: "response.done" });
+        await vi.advanceTimersByTimeAsync(6 * 60_000);
+        expect(toBrowser().some((m) => m.type === "ENDED")).toBe(false);
+
+        harness.sdk.stub("threads.interactions.list", async () => [{ id: "int_2" }] as never);
+        upstream.emit({ type: "response.function_call_arguments.done", call_id: "s2", name: "get_agent_status", arguments: "{}" });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(outputOf(upstream, "s2")).toMatch(/waiting for the user/);
+        expect(statuses(toBrowser).at(-1)).toBe("waiting for you");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  describe("stop_agent", () => {
+    const stop = (upstream: FakeUpstream) =>
+      upstream.emit({ type: "response.function_call_arguments.done", call_id: "stop", name: "stop_agent", arguments: "{}" });
+    const outputOf = (upstream: FakeUpstream, callId: string) =>
+      (upstream.ofType("conversation.item.create") as { item: { call_id?: string; output?: string } }[]).find(
+        (m) => m.item.call_id === callId,
+      )?.item.output;
+
+    it("does not announce a stopped turn as finished when thread.idle lands before threads.stop returns", async () => {
+      const { harness, upstream, toBrowser } = await liveSession();
+      await harness.emitThreadEvent("thread.active", { thread: thread("active") });
+      // bb settles the thread, and tells plugins, before the stop call resolves.
+      harness.sdk.stub("threads.stop", async () => {
+        await harness.emitThreadEvent("thread.idle", { thread: thread("idle"), lastAssistantText: "Half a migration." });
+        return {} as never;
+      });
+      stop(upstream);
+      await flush();
+      expect(outputOf(upstream, "stop")).toBe("The agent was stopped.");
+      expect(userTexts(upstream).some((text) => text.includes("The agent finished"))).toBe(false);
+      expect(userTexts(upstream).some((text) => text.includes("Half a migration"))).toBe(false);
+      expect(toBrowser()).toContainEqual({ type: "AGENT_STATUS", status: "idle" });
+    });
+
+    it("keeps waiting for the result when the stop fails and the turn runs on", async () => {
+      const { harness, upstream } = await liveSession();
+      await harness.emitThreadEvent("thread.active", { thread: thread("active") });
+      harness.sdk.stub("threads.stop", async () => {
+        throw new Error("stop refused");
+      });
+      stop(upstream);
+      await flush();
+      expect(outputOf(upstream, "stop")).toBe("Error: stop refused");
+      upstream.emit({ type: "response.done" });
+      await harness.emitThreadEvent("thread.idle", { thread: thread("idle"), lastAssistantText: "All done." });
+      expect(userTexts(upstream).at(-1)).toMatch(/The agent finished.*All done/);
+    });
+
+    it("does not wait for a result that already came when the stop fails after the turn ended", async () => {
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+      try {
+        const { harness, upstream, toBrowser } = await liveSession();
+        await harness.emitThreadEvent("thread.active", { thread: thread("active") });
+        harness.sdk.stub("threads.stop", async () => {
+          await harness.emitThreadEvent("thread.idle", { thread: thread("idle"), lastAssistantText: "Done anyway." });
+          throw new Error("nothing to stop");
+        });
+        stop(upstream);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(outputOf(upstream, "stop")).toBe("Error: nothing to stop");
+        upstream.emit({ type: "response.done" });
+        // Not left waiting on a turn that is over: plain idle ends it at five minutes.
+        await vi.advanceTimersByTimeAsync(5 * 60_000 + 15_000);
+        expect(toBrowser().some((m) => m.type === "ENDED")).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   it("answers a tool that finishes while another response is playing", async () => {

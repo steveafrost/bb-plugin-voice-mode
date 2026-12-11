@@ -24,6 +24,8 @@ export const DEFAULT_REALTIME_MODEL = "gpt-realtime-2";
 export const DEFAULT_TRANSCRIBE_MODEL = "gpt-4o-mini-transcribe";
 
 export const MODEL_SETTINGS_CHANNEL = "voice-mode:model-settings";
+/** Fires when the connection mode or the API key changes; the model lists depend on both. */
+export const CONNECTION_SETTINGS_CHANNEL = "voice-mode:connection-settings";
 
 export const voiceModeRpcContract = defineRpcContract({
   "models.list": {

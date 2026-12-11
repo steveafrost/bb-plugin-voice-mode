@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ERROR_DISMISS_MS, sessionFor, stopAllSessions, undockedSession } from "../session";
 
-const audio = vi.hoisted(() => ({ startMic: vi.fn(), closeMs: 20 }));
+const audio = vi.hoisted(() => ({ startMic: vi.fn(), closeMs: 20, closes: 0 }));
 
 vi.mock("../audio", () => ({
   BARGE_IN_CHUNKS: 5,
@@ -23,6 +23,7 @@ vi.mock("../audio", () => ({
     // AudioContext.close() takes real time.
     async close() {
       await sleep(audio.closeMs);
+      audio.closes++;
     }
   },
 }));
@@ -54,6 +55,7 @@ const socketsFor = (threadId: string) => sockets.filter((socket) => socket.url.i
 beforeEach(() => {
   sockets = [];
   mic = { starts: 0, stops: 0 };
+  audio.closes = 0;
   vi.stubGlobal("WebSocket", Socket);
   vi.stubGlobal("window", { location: { href: "http://localhost" } });
   audio.startMic.mockImplementation(async () => {
@@ -176,4 +178,91 @@ it("does not let an old error's timer clear a session that was restarted", async
   } finally {
     vi.useRealTimers();
   }
+});
+
+// Teardown takes real time (the mic's tracks stop, the AudioContext closes), and
+// every way into it has to be waited for, or two runs hold the mic at once.
+it("makes a second stop() wait for the teardown the first one started", async () => {
+  const session = sessionFor("thr_race_h");
+  await session.start();
+  await socketsFor("thr_race_h")[0].onmessage({ data: READY });
+
+  const first = session.stop();
+  await session.stop(); // a second click on End, or the window closing
+  expect(mic.stops).toBe(1);
+  expect(audio.closes).toBe(1);
+  expect(session.state.phase).toBe("off");
+  await first;
+});
+
+it("does not connect a restart until the previous run has let go of the mic and its player", async () => {
+  const session = sessionFor("thr_race_i");
+  await session.start();
+  await socketsFor("thr_race_i")[0].onmessage({ data: READY });
+
+  const stopping = session.stop();
+  const starting = session.start(); // the shortcut, twice in a row
+  await sleep(5);
+  expect(socketsFor("thr_race_i")).toHaveLength(1);
+  expect(audio.closes).toBe(0);
+  await starting;
+  expect(mic.stops).toBe(1);
+  expect(audio.closes).toBe(1);
+  expect(socketsFor("thr_race_i")).toHaveLength(2);
+  expect(session.state.phase).toBe("connecting");
+  await stopping;
+});
+
+it("makes stop() and the next start() wait for a teardown the server started", async () => {
+  const session = sessionFor("thr_race_j");
+  await session.start();
+  const [socket] = socketsFor("thr_race_j");
+  await socket.onmessage({ data: READY });
+
+  // The backend ends the session (idle limit); cleanup now waits on the mic and the player.
+  const ended = socket.onmessage({ data: JSON.stringify({ type: "ENDED" }) });
+  await session.stop();
+  expect(audio.closes).toBe(1);
+  await ended;
+
+  await session.start();
+  const [, next] = socketsFor("thr_race_j");
+  await next.onmessage({ data: READY });
+  const ending = next.onmessage({ data: JSON.stringify({ type: "ENDED" }) });
+  await session.start();
+  expect(audio.closes).toBe(2);
+  expect(socketsFor("thr_race_j")).toHaveLength(3);
+  await ending;
+});
+
+it("cancels a start() that a stop() overtakes while it waits for its own previous run", async () => {
+  const session = sessionFor("thr_race_k");
+  await session.start();
+  await socketsFor("thr_race_k")[0].onmessage({ data: READY });
+
+  void session.stop();
+  const starting = session.start();
+  await sleep(5);
+  await session.stop();
+  await starting;
+  expect(socketsFor("thr_race_k")).toHaveLength(1);
+  expect(session.state.phase).toBe("off");
+});
+
+it("reports a failed teardown to the stop() that ran it, and to nobody waiting behind it", async () => {
+  audio.startMic.mockImplementation(async () => async () => {
+    await sleep(5);
+    throw new Error("track already ended");
+  });
+  const session = sessionFor("thr_race_l");
+  await session.start();
+  await socketsFor("thr_race_l")[0].onmessage({ data: READY });
+
+  const first = session.stop();
+  const second = session.stop();
+  const restart = session.start();
+  await expect(first).rejects.toThrow("track already ended");
+  await expect(second).resolves.toBeUndefined();
+  await expect(restart).resolves.toBeUndefined();
+  expect(socketsFor("thr_race_l")).toHaveLength(2);
 });

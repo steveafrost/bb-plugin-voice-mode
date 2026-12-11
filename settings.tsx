@@ -1,10 +1,17 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { type PluginSettingsSectionProps, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type PluginSettingsSectionProps, useRealtime, useRpc, useSettings } from "@get-bb/plugin-sdk/app";
 import type { VoiceModelOption, VoiceModelSelection, voiceModeRpcContract } from "./contract";
 
 const DEFAULT_REALTIME_MODEL = "gpt-realtime-2";
 const DEFAULT_TRANSCRIBE_MODEL = "gpt-4o-mini-transcribe";
 const MODEL_SETTINGS_CHANNEL = "voice-mode:model-settings";
+const CONNECTION_SETTINGS_CHANNEL = "voice-mode:connection-settings";
+/**
+ * The settings the live model lists depend on. A secret (the API key) is never
+ * in what the page can read, so the backend also signals a change of these on
+ * CONNECTION_SETTINGS_CHANNEL; the page listens to both.
+ */
+const CATALOG_SETTINGS = ["connection", "openaiApiKey", "realtimeUrl"] as const;
 
 const SELECT_CLASS =
   "h-8 w-full rounded-md border border-input bg-background px-2.5 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:cursor-not-allowed disabled:opacity-60";
@@ -153,32 +160,49 @@ export function VoiceModelSelectRow({
 
 export function VoiceModeModelSettings(_props: PluginSettingsSectionProps) {
   const rpc = useRpc<typeof voiceModeRpcContract>();
+  const settings = useSettings();
   const [selection, setSelection] = useState<VoiceModelSelection | null>(null);
   const [realtimeCatalog, setRealtimeCatalog] = useState<ScopeCatalogState>(EMPTY_CATALOG);
   const [transcribeCatalog, setTranscribeCatalog] = useState<ScopeCatalogState>(EMPTY_CATALOG);
   const [delegationCatalog, setDelegationCatalog] = useState<ScopeCatalogState>(EMPTY_CATALOG);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  // Kept apart: each has its own cause and its own way back, and a list that
+  // loads fine must not hide that the saved choices did not.
+  const [selectionError, setSelectionError] = useState<string | null>(null);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  // The latest request of each kind; an older one that answers late is dropped.
+  const selectionRequest = useRef(0);
+  const catalogRequest = useRef(0);
+  const selectionLoaded = useRef(false);
+  selectionLoaded.current = selection !== null;
 
   const loadSelection = useCallback(async () => {
+    const request = ++selectionRequest.current;
     try {
-      setSelection(await rpc.call("modelSettings.get", null));
+      const next = await rpc.call("modelSettings.get", null);
+      if (request !== selectionRequest.current) return;
+      setSelection(next);
+      setSelectionError(null);
     } catch (err) {
-      setError(errorText(err));
+      if (request === selectionRequest.current) setSelectionError(errorText(err));
     }
   }, [rpc]);
 
   const loadModels = useCallback(
     async (refresh = false) => {
+      const request = ++catalogRequest.current;
       setLoading(true);
-      setError(null);
+      setCatalogError(null);
       try {
         const [rt, stt, delegation] = await Promise.allSettled([
           rpc.call("models.list", { scope: "realtime", refresh }),
           rpc.call("models.list", { scope: "transcription", refresh }),
           rpc.call("models.list", { scope: "delegation", refresh }),
         ]);
+        // A newer load (Refresh, or the connection changed) owns the lists now.
+        if (request !== catalogRequest.current) return;
         const errors: string[] = [];
         if (rt.status === "fulfilled") {
           setRealtimeCatalog({ models: rt.value.models, latestModelsOnly: Boolean(rt.value.latestModelsOnly) });
@@ -202,19 +226,45 @@ export function VoiceModeModelSettings(_props: PluginSettingsSectionProps) {
           errors.push(errorText(delegation.reason));
         }
         if (errors.length) {
-          setError([...new Set(errors)].join(" "));
+          setCatalogError([...new Set(errors)].join(" "));
         }
       } finally {
-        setLoading(false);
+        if (request === catalogRequest.current) setLoading(false);
       }
     },
     [rpc],
+  );
+
+  /** Load the lists again, and the saved choices too if they never arrived. */
+  const reload = useCallback(
+    (refresh: boolean) => {
+      if (!selectionLoaded.current) void loadSelection();
+      void loadModels(refresh);
+    },
+    [loadSelection, loadModels],
   );
 
   useEffect(() => {
     void loadSelection();
     void loadModels(false);
   }, [loadSelection, loadModels]);
+
+  // The lists come from whatever the Connection setting and the API key reach,
+  // so a change to either makes the ones on screen (and their errors) stale.
+  const values = settings.values;
+  const catalogKey = values ? JSON.stringify(CATALOG_SETTINGS.map((key) => values[key] ?? null)) : null;
+  const loadedFor = useRef<string | null>(null);
+  useEffect(() => {
+    // Still loading. The first values to arrive are the ones the mount load used.
+    if (catalogKey === null) return;
+    const previous = loadedFor.current;
+    loadedFor.current = catalogKey;
+    if (previous !== null && previous !== catalogKey) reload(false);
+  }, [catalogKey, reload]);
+
+  useRealtime(CONNECTION_SETTINGS_CHANNEL, () => {
+    reload(false);
+  });
 
   useRealtime(MODEL_SETTINGS_CHANNEL, () => {
     void loadSelection();
@@ -223,11 +273,15 @@ export function VoiceModeModelSettings(_props: PluginSettingsSectionProps) {
   const save = useCallback(
     async (patch: Partial<VoiceModelSelection>) => {
       setSaving(true);
-      setError(null);
+      setSaveError(null);
       try {
-        setSelection(await rpc.call("modelSettings.set", patch));
+        const saved = await rpc.call("modelSettings.set", patch);
+        // Newer than any read still in flight.
+        selectionRequest.current += 1;
+        setSelection(saved);
+        setSelectionError(null);
       } catch (err) {
-        setError(errorText(err));
+        setSaveError(errorText(err));
       } finally {
         setSaving(false);
       }
@@ -248,12 +302,18 @@ export function VoiceModeModelSettings(_props: PluginSettingsSectionProps) {
           <p className="text-xs text-subtle-foreground">
             Scoped to live OpenAI realtime voice, speech transcription, and delegation models.
           </p>
-          <button type="button" className={BUTTON_CLASS} disabled={loading} onClick={() => void loadModels(true)}>
+          <button type="button" className={BUTTON_CLASS} disabled={loading} onClick={() => reload(true)}>
             {loading ? "Loading..." : "Refresh models"}
           </button>
         </div>
 
-        {error ? <p className="text-xs text-destructive">{error}</p> : null}
+        {selectionError ? (
+          <p className="text-xs text-destructive">
+            Could not load your model choices, so the pickers are locked: {selectionError} Refresh models to try again.
+          </p>
+        ) : null}
+        {catalogError ? <p className="text-xs text-destructive">{catalogError}</p> : null}
+        {saveError ? <p className="text-xs text-destructive">{saveError}</p> : null}
 
         <VoiceModelSelectRow
           id="vm-realtime-model"

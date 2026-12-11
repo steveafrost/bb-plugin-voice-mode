@@ -22,8 +22,12 @@ import {
   useSettings,
 } from "@get-bb/plugin-sdk/app";
 import { isLive, sessionFor, stopAllSessions, subscribeAll, undockedSession, type Phase, type VoiceSession } from "./session";
-import { compactThreadComposers, planCompactHosts, type CompactComposer } from "./compact-hosts";
+import { composerCanStart } from "./compact-hosts";
 import { ConnectionPluginsSection } from "./connection-plugins";
+import { MIC_BUTTON_SELECTOR, afterNextPaint, compactComposerForms } from "./dom";
+import { LevelWave } from "./level-wave";
+import { mountSidebarSlot } from "./sidebar-slot";
+import { useCompactHosts } from "./use-compact-hosts";
 import { VoiceModeModelSettings } from "./settings";
 import "./app.css";
 
@@ -49,66 +53,6 @@ const LIVE_ATTR = "data-voice-mode-live";
 
 function useVoiceState(session: VoiceSession) {
   return useSyncExternalStore(session.subscribe, session.getState);
-}
-
-// Codex-style waveform: seven rounded bars, tallest in the middle, driven by
-// the live audio level (mic while listening, the model's voice while speaking).
-const PROFILE = [0.35, 0.6, 0.85, 1, 0.85, 0.6, 0.35];
-const BAR_W = 2.5;
-const GAP = 1.5;
-const H = 16;
-const MIN_H = 2.5;
-
-function LevelWave({ session, phase, muted }: { session: VoiceSession; phase: Phase; muted: boolean }) {
-  const bars = useRef<(SVGRectElement | null)[]>([]);
-  useEffect(() => {
-    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const current = PROFILE.map(() => MIN_H);
-    let frame = 0;
-    const tick = (now: number) => {
-      const level = session.level();
-      const gain = phase === "speaking" ? 5 : 7;
-      PROFILE.forEach((weight, i) => {
-        let amount: number;
-        if (muted) amount = 0;
-        else if (phase === "connecting") amount = reduce ? 0.4 : 0.25 + 0.35 * (0.5 + 0.5 * Math.sin(now / 220 - i * 0.7));
-        else if (reduce) amount = 0.5;
-        else {
-          const wobble = 0.12 + 0.06 * Math.sin(now / 160 + i * 1.3);
-          amount = Math.min(1, wobble + level * gain * (0.75 + 0.25 * Math.sin(now / 90 + i * 2.1)));
-        }
-        const target = MIN_H + (H - MIN_H) * weight * amount;
-        current[i] += (target - current[i]) * 0.35;
-        const rect = bars.current[i];
-        if (rect) {
-          rect.setAttribute("height", current[i].toFixed(2));
-          rect.setAttribute("y", ((H - current[i]) / 2).toFixed(2));
-        }
-      });
-      frame = requestAnimationFrame(tick);
-    };
-    frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
-  }, [session, phase, muted]);
-
-  const width = PROFILE.length * BAR_W + (PROFILE.length - 1) * GAP;
-  return (
-    <svg viewBox={`0 0 ${width} ${H}`} width={width} height={H} fill="currentColor" aria-hidden className="shrink-0">
-      {PROFILE.map((_, i) => (
-        <rect
-          key={i}
-          ref={(el) => {
-            bars.current[i] = el;
-          }}
-          x={i * (BAR_W + GAP)}
-          y={(H - MIN_H) / 2}
-          width={BAR_W}
-          height={MIN_H}
-          rx={BAR_W / 2}
-        />
-      ))}
-    </svg>
-  );
 }
 
 // Lucide mic / mic-off / x / undo-2 glyphs, inlined because bb's icon set lacks MicOff.
@@ -191,7 +135,7 @@ function rememberExpandFrom(session: VoiceSession, button: HTMLElement, docked: 
   // Docked, the mic sits left of the waveform and goes away with it, so start
   // from its left edge too; then nothing else in the composer row moves.
   // Undocked (fallback), the mic stays put, so the pill grows from the button.
-  const mic = docked ? button.closest("form")?.querySelector<HTMLElement>('button[aria-label="Start voice input"]') : null;
+  const mic = docked ? button.closest("form")?.querySelector<HTMLElement>(MIC_BUTTON_SELECTOR) : null;
   const left = mic?.getBoundingClientRect().width ? mic.getBoundingClientRect().left : button.getBoundingClientRect().left;
   const background = getComputedStyle(button).backgroundColor;
   expandFrom.set(session, { width: right - left, background });
@@ -376,57 +320,7 @@ function ComposerVoice() {
   if (!threadId || composer.layout === "compact") return null;
   // Keyed by thread: bb can keep this action mounted across a thread switch,
   // and the last thread's phase must not slide closed in the next composer.
-  return <ThreadComposerVoice key={threadId} threadId={threadId} canStart={composer.isEmpty && !composer.isRunning} />;
-}
-
-/**
- * bb's composer is a plugin (`builtin:composer`), swappable under Settings →
- * Appearance → Composer, so these markers belong to that plugin rather than to
- * a stable bb API. A different composer can therefore leave a composer compact
- * with no marker to find; the count check in planCompactHosts already refuses
- * to guess there, and warnUnhostedComposers says so out loud instead of the
- * button quietly not appearing.
- */
-const COMPACT_FORM_SELECTOR = "form[data-promptbox][data-promptbox-compact]";
-
-/**
- * The composers on screen that bb is drawing compact: collapsed or phone
- * width, the case where its action row leaves our composer action out.
- */
-function compactComposerForms(): HTMLFormElement[] {
-  return Array.from(document.querySelectorAll<HTMLFormElement>(COMPACT_FORM_SELECTOR));
-}
-
-/** One warning per distinct lament, so a re-render cannot flood the console. */
-const warned = new Set<string>();
-function warnOnce(message: string, detail?: unknown) {
-  if (warned.has(message)) return;
-  warned.add(message);
-  console.warn(`[voice-mode] ${message}`, detail ?? "");
-}
-
-/**
- * Say so when a composer is compact and we can't find its form, which is what a
- * swapped composer looks like from here. Without this the button just doesn't
- * appear, and a silent feature loss is hard to tell from a bug.
- */
-function warnUnhostedComposers(composers: readonly CompactComposer[], formCount: number) {
-  const compact = compactThreadComposers(composers).length;
-  if (!compact) return;
-  if (!formCount) {
-    warnOnce(
-      `voice mode can't place its button: ${compact} compact thread composer(s) but no ${COMPACT_FORM_SELECTOR}. ` +
-        "bb's compact composer has no plugin action slot, so voice mode hosts its own. If you switched composer " +
-        "under Settings → Appearance → Composer, this marker may not be there.",
-    );
-    return;
-  }
-  if (formCount !== compact || compact > 1) {
-    warnOnce(
-      `voice mode is standing down: ${compact} compact thread composer(s) vs ${formCount} compact form(s); it hosts only one of each.`,
-      { composers: compact, forms: formCount },
-    );
-  }
+  return <ThreadComposerVoice key={threadId} threadId={threadId} canStart={composerCanStart(composer)} />;
 }
 
 /**
@@ -438,13 +332,8 @@ function warnUnhostedComposers(composers: readonly CompactComposer[], formCount:
  * guessing.
  */
 function CompactVoiceButtons() {
-  const composers = useComposers();
-  const formCount = compactComposerForms().length;
-  const hosts = planCompactHosts(composers, formCount);
-  if (!hosts) {
-    warnUnhostedComposers(composers, formCount);
-    return null;
-  }
+  const hosts = useCompactHosts(useComposers());
+  if (!hosts) return null;
   return (
     <>
       {hosts.map((host) => (
@@ -548,11 +437,10 @@ function StartVoiceButton({ session, docked }: { session: VoiceSession; docked: 
   // put `transition: all` on buttons, and then the button animates from its
   // fallback shape (a rounded-md box) to the send shape on every thread switch,
   // even though the look is applied before the first paint.
+  // "Painted once" takes two frames: an effect can run before its commit has
+  // painted, and a frame asked for there runs ahead of that paint.
   const [settled, setSettled] = useState(false);
-  useEffect(() => {
-    const frame = requestAnimationFrame(() => setSettled(true));
-    return () => cancelAnimationFrame(frame);
-  }, []);
+  useEffect(() => afterNextPaint(() => setSettled(true)), []);
   return (
     <span className="voice-mode-start ml-1 inline-flex" data-tip="Start new voice chat">
       <button
@@ -720,83 +608,15 @@ function ThreadComposerVoice({
 /**
  * A slot of our own at the bottom of the sidebar's panel body, just above the
  * footer (the Settings / more menu), so the pill stays inside the panel's
- * border, takes space from the thread list, and the footer doesn't move. Found
- * by bb's `data-testid="app-sidebar-body"` marker (the flex column inside the
- * nav-rail panel, so the icon rail beside it is left alone); null when the
- * sidebar is collapsed or the marker is gone. bb has no plugin slot here.
+ * border, takes space from the thread list, and the footer doesn't move. Null
+ * when the sidebar is collapsed or its marker is gone (see sidebar-slot.ts);
+ * bb has no plugin slot here.
  */
 function useSidebarSlot(enabled: boolean): HTMLElement | null {
   const [slot, setSlot] = useState<HTMLElement | null>(null);
-  // A layout effect: the first place() below is synchronous, so the pill goes
+  // A layout effect: the first placement is synchronous, so the pill goes
   // straight into the sidebar instead of painting once as a floating chip.
-  useLayoutEffect(() => {
-    if (!enabled) return;
-    let frame = 0;
-    let current: HTMLElement | null = null;
-    let tracked: HTMLElement | null | undefined;
-    const search = new MutationObserver(() => schedule());
-    const scoped = new MutationObserver(() => schedule());
-    const resize = new ResizeObserver(() => schedule());
-    const track = (body: HTMLElement | null) => {
-      if (body === tracked) return;
-      tracked = body;
-      search.disconnect();
-      scoped.disconnect();
-      resize.disconnect();
-      if (body) {
-        scoped.observe(body, { childList: true, attributes: true, attributeFilter: ["data-state", "style", "hidden"] });
-        // The body, or a panel around it, can be removed outright; a resize
-        // observer does not report that everywhere, so watch each ancestor's
-        // children (cheap: no subtree).
-        for (let up = body.parentElement; up; up = up.parentElement) scoped.observe(up, { childList: true });
-        resize.observe(body);
-      } else {
-        search.observe(document.body, {
-          childList: true,
-          subtree: true,
-          attributes: true,
-          attributeFilter: ["data-state", "data-collapsible", "style", "hidden"],
-        });
-      }
-    };
-    const place = () => {
-      frame = 0;
-      const body =
-        Array.from(document.querySelectorAll<HTMLElement>('[data-testid="app-sidebar-body"]')).find(
-          (el) => !el.hidden && el.getBoundingClientRect().width > 80,
-        ) ?? null;
-      track(body);
-      // React may append its own children after ours; keep ours last.
-      if (current && body && current.parentElement === body && body.lastElementChild === current) return;
-      if (current && body && current.parentElement === body) {
-        body.appendChild(current);
-        return;
-      }
-      current?.remove();
-      current = null;
-      if (body) {
-        current = document.createElement("div");
-        current.setAttribute("data-voice-mode-sidebar-slot", "");
-        body.appendChild(current);
-      }
-      setSlot(current);
-    };
-    const schedule = () => {
-      if (!frame) frame = requestAnimationFrame(place);
-    };
-    place();
-    // Watch the whole document only while the sidebar is missing.
-    window.addEventListener("resize", schedule);
-    return () => {
-      search.disconnect();
-      scoped.disconnect();
-      resize.disconnect();
-      window.removeEventListener("resize", schedule);
-      cancelAnimationFrame(frame);
-      current?.remove();
-      setSlot(null);
-    };
-  }, [enabled]);
+  useLayoutEffect(() => (enabled ? mountSidebarSlot(setSlot) : undefined), [enabled]);
   return slot;
 }
 

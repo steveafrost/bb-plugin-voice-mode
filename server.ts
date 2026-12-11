@@ -27,6 +27,7 @@ import { z } from "zod";
 import {
   DEFAULT_REALTIME_MODEL,
   DEFAULT_TRANSCRIBE_MODEL,
+  CONNECTION_SETTINGS_CHANNEL,
   MODEL_SETTINGS_CHANNEL,
   VoiceModelOptionSchema,
   VoiceModelSelectionSchema,
@@ -300,6 +301,15 @@ export default async function plugin(bb: BbPluginApi) {
       : {}),
   });
 
+  // The live model lists depend on the connection mode and the API key. The
+  // key is a secret the settings page cannot read, so say when either changes
+  // (never what it changed to) and the page reloads its lists.
+  settings.onChange((next, prev) => {
+    if (next.connection !== prev.connection || next.openaiApiKey !== prev.openaiApiKey) {
+      bb.realtime.publish(CONNECTION_SETTINGS_CHANNEL, { at: Date.now() });
+    }
+  });
+
   if (migrationPending) {
     if (readLegacy) {
       const { model } = await settings.get();
@@ -320,13 +330,16 @@ export default async function plugin(bb: BbPluginApi) {
     settled(outcome: { failed: boolean; text: string | null }): void;
     pending(): void;
   };
-  /** Whether the agent is stopped on a question or permission for the user. */
-  async function hasPendingInteraction(threadId: string): Promise<boolean> {
+  /** Whether the agent is stopped on a question or permission for the user; null when bb could not say. */
+  async function pendingInteraction(threadId: string): Promise<boolean | null> {
     try {
       return (await bb.sdk.threads.interactions.list({ threadId })).length > 0;
     } catch {
-      return false;
+      return null;
     }
+  }
+  async function hasPendingInteraction(threadId: string): Promise<boolean> {
+    return (await pendingInteraction(threadId)) === true;
   }
   const watchers = new Map<string, Set<TurnEvents>>();
   const each = (threadId: string, fn: (w: TurnEvents) => void) => watchers.get(threadId)?.forEach(fn);
@@ -555,13 +568,17 @@ export default async function plugin(bb: BbPluginApi) {
   bb.http.experimental_websocket("/session", ({ url }) => {
     const threadId = url.searchParams.get("threadId") ?? "";
     let upstream: WebSocket | null = null;
-    let browser: { send(data: string): void; close(code?: number, reason?: string): void } | null = null;
+    let browser: { send(data: string): void; close(code?: number, reason?: string): void; readyState?: number } | null = null;
     let closed = false;
     let ready = false;
     // An agent turn is running that we'll report on when it settles.
     let awaitingResult = false;
     // The agent is stopped on a question or permission only the bb UI can answer.
     let blocked = false;
+    // Thread events seen, and turns seen ending: a read of bb that an event
+    // overtook is stale, and so is a restore after a stop that failed.
+    let turnEventSeq = 0;
+    let settledSeq = 0;
     // Response bookkeeping: bb updates wait for an idle model; tool outputs
     // need one response.create once the response that called them is done.
     let responseActive = false;
@@ -636,42 +653,79 @@ export default async function plugin(bb: BbPluginApi) {
     // after IDLE_MS with nobody talking and no reply playing; while an agent
     // turn is running (and not blocked on the user), wait up to AGENT_WAIT_MS;
     // never past MAX_SESSION_MS.
-    const startedAt = Date.now();
+    let startedAt = Date.now();
     let lastActivity = startedAt;
-    const idleTimer = setInterval(() => {
+    // Started in onOpen: a connection that never opens has nothing to end.
+    let idleTimer: ReturnType<typeof setInterval> | null = null;
+    /** `verified` is set once bb has just been asked whether the question is still open. */
+    const idleCheck = (verified = false) => {
+      if (closed) return;
       const now = Date.now();
       if (now - startedAt >= MAX_SESSION_MS) {
         bb.log.info(`voice session ${threadId}: ended at the ${MAX_SESSION_MS / 60000} minute limit`);
         return shutdown();
       }
       const quietFor = now - lastActivity;
-      const agentWorking = awaitingResult && !blocked;
       if (
         !ready ||
         responseActive ||
         activeLiveResponses.size > 0 ||
         pendingFollowUp !== null ||
-        quietFor < IDLE_MS ||
-        (agentWorking && quietFor < AGENT_WAIT_MS)
+        quietFor < IDLE_MS
       )
         return;
+      if (awaitingResult && quietFor < AGENT_WAIT_MS) {
+        if (!blocked) return;
+        // A turn blocked on the user stops holding the session open, so ask bb
+        // first: the user may have answered, and then the agent is working.
+        if (!verified) return void recheckBlocked().then(() => idleCheck(true));
+      }
       bb.log.info(`voice session ${threadId}: ended after ${Math.round(quietFor / 60000)} idle minutes`);
       shutdown();
-    }, IDLE_CHECK_MS);
+    };
 
     const toBrowser = (message: ServerToBrowser) => {
-      if (!closed) browser?.send(JSON.stringify(message));
+      if (closed || !browser) return;
+      // A closing socket throws on send, and nothing a session does to end
+      // itself may depend on the browser still listening.
+      if ("readyState" in browser && typeof browser.readyState === "number" && browser.readyState !== WebSocket.OPEN) return;
+      try {
+        browser.send(JSON.stringify(message));
+      } catch {
+        // The socket is closing.
+      }
+    };
+    // bb emits no event when the user answers a question, and the thread stays
+    // active throughout, so `blocked` is read again before anything relies on
+    // it. One read at a time: the idle timer and a tool call share it.
+    let recheckingBlocked: Promise<void> | null = null;
+    const recheckBlocked = (): Promise<void> => {
+      if (!blocked || closed) return Promise.resolve();
+      recheckingBlocked ??= (async () => {
+        const seq = turnEventSeq;
+        const pending = await pendingInteraction(threadId);
+        // An event that landed meanwhile knows better, and a failed read knows nothing.
+        if (closed || seq !== turnEventSeq || pending !== false || !blocked) return;
+        blocked = false;
+        if (awaitingResult) toBrowser({ type: "AGENT_STATUS", status: "active" });
+      })().finally(() => {
+        recheckingBlocked = null;
+      });
+      return recheckingBlocked;
     };
     const toUpstream = (message: unknown) => {
       if (upstream?.readyState === WebSocket.OPEN) upstream.send(JSON.stringify(message));
     };
     const turnEvents: TurnEvents = {
       active() {
+        turnEventSeq += 1;
         awaitingResult = true;
         blocked = false;
         toBrowser({ type: "AGENT_STATUS", status: "active" });
       },
       settled({ failed, text }) {
+        turnEventSeq += 1;
+        settledSeq += 1;
         toBrowser({ type: "AGENT_STATUS", status: failed ? "error" : "idle" });
         blocked = false;
         if (!awaitingResult) return;
@@ -681,6 +735,7 @@ export default async function plugin(bb: BbPluginApi) {
         );
       },
       pending() {
+        turnEventSeq += 1;
         blocked = true;
         toBrowser({ type: "AGENT_STATUS", status: "waiting for you" });
         queueUpdate("[bb update] The agent stopped to ask the user something in bb (a question or a permission). Tell the user to answer it in bb.");
@@ -688,23 +743,36 @@ export default async function plugin(bb: BbPluginApi) {
     };
     const shutdown = () => {
       if (closed) return;
+      // Best effort (toBrowser never throws). Everything after it runs whatever
+      // state the browser socket is in: the upstream socket is a paid API.
       toBrowser({ type: "ENDED" });
       closed = true;
-      clearInterval(idleTimer);
+      if (idleTimer) clearInterval(idleTimer);
+      idleTimer = null;
       if (commentaryTimer) clearTimeout(commentaryTimer);
       commentaryTimer = null;
       liveTracker.close();
-      watchers.get(threadId)?.delete(turnEvents);
+      const watching = watchers.get(threadId);
+      watching?.delete(turnEvents);
+      if (watching?.size === 0) watchers.delete(threadId);
       if (endActiveSession === shutdown) endActiveSession = null;
-      if (live && ready && upstream?.readyState === WebSocket.OPEN) {
-        const socket = upstream;
-        toUpstream({ type: "session.close", event_id: eventId() });
-        closeTimer = setTimeout(() => socket.close(1000), LIVE_CLOSE_WAIT_MS);
-        closeTimer.unref?.();
-      } else {
-      upstream?.close(1000);
+      try {
+        if (live && ready && upstream?.readyState === WebSocket.OPEN) {
+          const socket = upstream;
+          toUpstream({ type: "session.close", event_id: eventId() });
+          closeTimer = setTimeout(() => socket.close(1000), LIVE_CLOSE_WAIT_MS);
+          closeTimer.unref?.();
+        } else {
+          upstream?.close(1000);
+        }
+      } catch (error) {
+        bb.log.warn(`voice session ${threadId}: closing the voice connection failed: ${String(error)}`);
       }
-      browser?.close(1000);
+      try {
+        browser?.close(1000);
+      } catch {
+        // Already closing.
+      }
     };
     const fail = (error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
@@ -853,6 +921,8 @@ export default async function plugin(bb: BbPluginApi) {
           });
           awaitingResult = true;
           toBrowser({ type: "TOOL", name, detail: text });
+          // The user may have answered the question since bb last said it was open.
+          await recheckBlocked();
           return blocked
             ? "Queued. The agent is waiting on a question in bb, so it will get this after the user answers there."
             : "Sent to the agent. Briefly acknowledge the check, then wait for [bb update] before answering the project question. The result is pending; do not infer that context is missing.";
@@ -870,8 +940,19 @@ export default async function plugin(bb: BbPluginApi) {
             }
           }
           if (closed) return "Session closed.";
-          await bb.sdk.threads.stop({ threadId });
+          // threads.stop can deliver thread.idle before it returns, so stop
+          // waiting for a result first: a turn the user stopped is not a turn
+          // that finished, and its partial output is not a result to announce.
+          const wasAwaiting = awaitingResult;
+          const settledBefore = settledSeq;
           awaitingResult = false;
+          try {
+            await bb.sdk.threads.stop({ threadId });
+          } catch (error) {
+            // Still running, unless it ended on its own meanwhile.
+            if (wasAwaiting && !closed && settledSeq === settledBefore) awaitingResult = true;
+            throw error;
+          }
           toBrowser({ type: "TOOL", name, detail: "Stopped the agent" });
           return "The agent was stopped.";
         }
@@ -885,11 +966,22 @@ export default async function plugin(bb: BbPluginApi) {
               liveTracker.discardPending();
             }
           }
-          const [thread, { output }, pending] = await Promise.all([
+          const seq = turnEventSeq;
+          const [thread, { output }, pendingState] = await Promise.all([
             bb.sdk.threads.get({ threadId }),
             bb.sdk.threads.output({ threadId }),
-            hasPendingInteraction(threadId),
+            pendingInteraction(threadId),
           ]);
+          const pending = pendingState === true;
+          // bb just said whether a question is open: keep `blocked` (and the
+          // pill) in step, unless a thread event landed during the read.
+          if (!closed && pendingState !== null && seq === turnEventSeq && pending !== blocked) {
+            blocked = pending;
+            if (pending) toBrowser({ type: "AGENT_STATUS", status: "waiting for you" });
+            else if (thread.status === "active" || thread.status === "starting") {
+              toBrowser({ type: "AGENT_STATUS", status: "active" });
+            }
+          }
           const status = pending ? `${thread.status}, waiting for the user to answer a question in bb` : thread.status;
           toBrowser({ type: "TOOL", name, detail: status });
           if (pending) return `Agent status: ${status}. The user needs to answer or approve in bb before work can continue.`;
@@ -1357,6 +1449,10 @@ export default async function plugin(bb: BbPluginApi) {
     return {
       onOpen(socket) {
         browser = socket;
+        startedAt = Date.now();
+        lastActivity = startedAt;
+        idleTimer = setInterval(() => idleCheck(), IDLE_CHECK_MS);
+        idleTimer.unref?.();
         bb.log.debug(`voice session ${threadId}: websocket opened`);
         if (!/^thr_[a-z0-9]+$/u.test(threadId)) return fail(new Error("Missing or invalid threadId"));
         start().catch(fail);

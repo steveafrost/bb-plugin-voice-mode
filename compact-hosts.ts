@@ -16,6 +16,21 @@ export interface CompactComposer {
   readonly layout: "compact" | "expanded";
   readonly isEmpty: boolean;
   readonly isRunning: boolean;
+  /** Missing on bb versions (and test stubs) that predate the field. */
+  readonly isSubmitting?: boolean;
+  readonly isAttaching?: boolean;
+}
+
+/**
+ * Whether the waveform may stand in for bb's send button: the composer is
+ * empty and nothing is in flight. A message being sent, or a file being
+ * uploaded, leaves the draft empty for a moment while bb's send button shows
+ * its busy spinner; taking its place then flashes the waveform over it.
+ */
+export function composerCanStart(
+  composer: Pick<CompactComposer, "isEmpty" | "isRunning" | "isSubmitting" | "isAttaching">,
+): boolean {
+  return composer.isEmpty && !composer.isRunning && !composer.isSubmitting && !composer.isAttaching;
 }
 
 /** One voice button and the compact form it belongs in, by index. */
@@ -60,7 +75,7 @@ export function planCompactHosts(
   return compact.map((composer, index) => ({
     key: composer.key,
     threadId: composer.scope.threadId,
-    canStart: composer.isEmpty && !composer.isRunning,
+    canStart: composerCanStart(composer),
     compactIndex: index,
     compactCount: compact.length,
   }));
