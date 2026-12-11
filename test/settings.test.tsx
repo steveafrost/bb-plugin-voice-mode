@@ -7,6 +7,7 @@ import { VoiceModeModelSettings, VoiceModelSelectRow } from "../settings";
 vi.mock("@get-bb/plugin-sdk/app", () => ({
   useRpc: () => ({ call: vi.fn(() => new Promise(() => {})) }),
   useRealtime: () => {},
+  useSettings: () => ({ values: { connection: "auto" }, isLoading: false }),
 }));
 
 describe("model settings before the live catalog loads", () => {
