@@ -11,7 +11,7 @@
 // composer action places the portal; bb doesn't mount plugin actions in its
 // compact (phone / collapsed) composer, so there the app overlay hosts the same
 // UI and pairs its host with the one compact form.
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import {
   definePluginApp,
@@ -19,16 +19,22 @@ import {
   useBbNavigate,
   useComposer,
   useComposers,
-  useSettings,
+  useRealtime,
+  useRpc,
 } from "@get-bb/plugin-sdk/app";
 import { isLive, sessionFor, stopAllSessions, subscribeAll, undockedSession, type Phase, type VoiceSession } from "./session";
 import { composerCanStart } from "./compact-hosts";
-import { ConnectionPluginsSection } from "./connection-plugins";
+import type { VoiceSettings, voiceModeRpcContract } from "./contract";
 import { MIC_BUTTON_SELECTOR, afterNextPaint, compactComposerForms } from "./dom";
 import { LevelWave } from "./level-wave";
 import { mountSidebarSlot } from "./sidebar-slot";
 import { useCompactHosts } from "./use-compact-hosts";
-import { VoiceModeModelSettings } from "./settings";
+import {
+  SETTINGS_CHANNEL,
+  VoiceBehaviorSettings,
+  VoiceConnectionSettings,
+  VoiceModeModelSettings,
+} from "./settings";
 import "./app.css";
 
 const LABELS: Record<Phase, string> = {
@@ -626,18 +632,48 @@ function useSidebarSlot(enabled: boolean): HTMLElement | null {
  * sidebar, above its footer, so you can still see, mute, end, or jump back to
  * the conversation. With the sidebar hidden it floats at the bottom-left.
  */
+/**
+ * The user's widget style, read from the plugin's backend and kept current.
+ * `isLoading` is true only until the first read answers or fails.
+ */
+function useWidgetStyle(): { widgetStyle: VoiceSettings["widgetStyle"] | undefined; isLoading: boolean } {
+  const rpc = useRpc<typeof voiceModeRpcContract>();
+  const [widgetStyle, setWidgetStyle] = useState<VoiceSettings["widgetStyle"]>();
+  const [isLoading, setIsLoading] = useState(true);
+  // The latest read; an older one that answers late is dropped.
+  const request = useRef(0);
+  const load = useCallback(async () => {
+    const id = ++request.current;
+    try {
+      const settings = await rpc.call("settings.get", null);
+      if (id === request.current) setWidgetStyle(settings.widgetStyle);
+    } catch {
+      // Keep the last style read; with none, the pill draws detailed.
+    } finally {
+      if (id === request.current) setIsLoading(false);
+    }
+  }, [rpc]);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  useRealtime(SETTINGS_CHANNEL, () => {
+    void load();
+  });
+  return { widgetStyle, isLoading };
+}
+
 function FloatingVoice() {
   const session = useSyncExternalStore(subscribeAll, undockedSession);
   const slot = useSidebarSlot(session !== null);
   // Read here, not in the pill: this overlay is always mounted, so the setting
   // is loaded long before a pill shows. Read in the pill, it loaded after the
   // pill's first paint, and a compact pill drew detailed for a few frames.
-  const settings = useSettings();
+  const settings = useWidgetStyle();
   if (!session) return null;
   // Still loading (a session left within moments of bb starting): wait rather
   // than draw one style and flip. A failed load falls through to detailed.
-  if (!settings.values && settings.isLoading) return null;
-  const detailed = settings.values?.widgetStyle !== "compact";
+  if (!settings.widgetStyle && settings.isLoading) return null;
+  const detailed = settings.widgetStyle !== "compact";
   if (!slot) return <FloatingPill session={session} placement="floating" detailed={detailed} />;
   return createPortal(<FloatingPill session={session} placement="sidebar" detailed={detailed} />, slot);
 }
@@ -784,19 +820,25 @@ export default definePluginApp((app) => {
     component: CompactVoiceButtons,
   });
 
-  // The Connection setting's description can only be plain text, so the two
-  // known connection plugins get links and install commands here.
+  // The whole settings page, in the order bb draws it.
   app.slots.settingsSection({
-    id: "connection-plugins",
-    title: "Connection plugins",
-    description: "Voice Mode installs with none of these. Install one and leave Connection on auto.",
-    component: ConnectionPluginsSection,
+    id: "voice-behavior",
+    title: "Voice & behavior",
+    description: "How Voice Mode sounds, looks, and talks to your agent.",
+    component: VoiceBehaviorSettings,
+  });
+
+  app.slots.settingsSection({
+    id: "voice-connection",
+    title: "Connection",
+    description: "Where Voice Mode opens its realtime audio session.",
+    component: VoiceConnectionSettings,
   });
 
   app.slots.settingsSection({
     id: "voice-models",
-    title: "Voice models",
-    description: "Choose realtime voice, input transcription, and Live delegation models.",
+    title: "Models",
+    description: "Realtime voice, transcription, and delegation models.",
     component: VoiceModeModelSettings,
   });
 

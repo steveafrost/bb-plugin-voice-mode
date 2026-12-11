@@ -77,3 +77,521 @@
 .voice-mode-back-row:focus-visible > span:first-child {
   color: var(--foreground);
 }
+
+/* ---------------------------------------------------------------------------
+   Settings page. bb draws each section's title and description; the card and
+   everything in it is ours, built on bb's theme variables so it follows the
+   theme. One card, hairlines between rows, label and description on the left,
+   the control on the right. The sections share these rules. */
+
+.vm-settings {
+  container: vm-settings / inline-size;
+  color: var(--foreground);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.vm-settings-card {
+  overflow: hidden;
+  border: 1px solid var(--border-seam, var(--border));
+  border-radius: var(--radius-lg, 10px);
+  background: var(--surface-recessed, transparent);
+}
+
+.vm-settings-card > * + *,
+.vm-settings-group > * + * {
+  border-top: 1px solid var(--border-seam, var(--border));
+}
+
+.vm-settings-group {
+  display: flex;
+  flex-direction: column;
+}
+
+/* Rows */
+
+.vm-settings-row {
+  display: flex;
+  align-items: center;
+  gap: 12px 24px;
+  min-height: 56px;
+  padding: 10px 14px;
+}
+
+.vm-settings-row--nested {
+  padding-left: 36px;
+}
+
+.vm-settings-row__text {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.vm-settings-row__control {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  width: 260px;
+  max-width: 100%;
+}
+
+.vm-settings-row--wide .vm-settings-row__control {
+  width: 340px;
+}
+
+/* A switch or a lone button: as wide as itself, and beside its label at any width. */
+.vm-settings-row--inline .vm-settings-row__control {
+  width: auto;
+}
+
+.vm-settings-label {
+  color: var(--foreground);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.vm-settings-desc,
+.vm-settings-note {
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+
+.vm-settings-note {
+  color: var(--subtle-foreground, var(--muted-foreground));
+}
+
+.vm-settings-note--error {
+  color: var(--destructive);
+}
+
+/* Controls */
+
+.vm-settings-select {
+  position: relative;
+  display: block;
+  width: 100%;
+  min-width: 0;
+}
+
+.vm-settings-select::after {
+  position: absolute;
+  top: 50%;
+  right: 10px;
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid var(--muted-foreground);
+  border-bottom: 1.5px solid var(--muted-foreground);
+  content: "";
+  pointer-events: none;
+  transform: translateY(-70%) rotate(45deg);
+}
+
+.vm-settings-select select,
+.vm-settings-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 30px;
+  border: 1px solid var(--input, var(--border));
+  border-radius: var(--radius-md, 6px);
+  background: var(--background);
+  color: var(--foreground);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  outline: none;
+  transition:
+    border-color 120ms ease,
+    box-shadow 120ms ease;
+}
+
+.vm-settings-select select {
+  padding: 0 28px 0 10px;
+  appearance: none;
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+
+.vm-settings-input {
+  flex: 1 1 0;
+  padding: 0 10px;
+}
+
+.vm-settings-input::placeholder {
+  color: var(--subtle-foreground, var(--muted-foreground));
+}
+
+.vm-settings-select select:hover:not(:disabled),
+.vm-settings-input:hover:not(:disabled) {
+  border-color: var(--border);
+}
+
+.vm-settings-select select:focus-visible,
+.vm-settings-input:focus-visible,
+.vm-settings-btn:focus-visible,
+.vm-settings-switch:focus-visible,
+.vm-settings-link:focus-visible {
+  border-color: var(--ring);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ring) 35%, transparent);
+  outline: none;
+}
+
+.vm-settings-disclosure:focus-visible {
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--ring) 55%, transparent);
+  outline: none;
+}
+
+.vm-settings-select select:disabled,
+.vm-settings-input:disabled,
+.vm-settings-btn:disabled,
+.vm-settings-switch:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.vm-settings-btn {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--input, var(--border));
+  border-radius: var(--radius-md, 6px);
+  background: var(--background);
+  color: var(--foreground);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    box-shadow 120ms ease;
+}
+
+.vm-settings-btn:hover:not(:disabled) {
+  background: var(--state-hover);
+}
+
+.vm-settings-btn--small {
+  height: 24px;
+  min-width: 56px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+.vm-settings-btn--primary {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+
+.vm-settings-btn--primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--primary) 88%, var(--background));
+}
+
+.vm-settings-switch {
+  position: relative;
+  flex: 0 0 auto;
+  width: 34px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--input, var(--border));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted-foreground) 28%, transparent);
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    box-shadow 120ms ease;
+}
+
+.vm-settings-switch__thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--background);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--foreground) 25%, transparent);
+  transition: transform 140ms ease;
+}
+
+.vm-settings-switch[aria-checked="true"] {
+  border-color: var(--primary);
+  background: var(--primary);
+}
+
+.vm-settings-switch[aria-checked="true"] .vm-settings-switch__thumb {
+  background: var(--primary-foreground);
+  transform: translateX(14px);
+}
+
+.vm-settings-link {
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: none;
+  color: var(--foreground);
+  font: inherit;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--foreground) 35%, transparent);
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.vm-settings-link:hover {
+  text-decoration-color: currentColor;
+}
+
+.vm-settings-key {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.vm-settings-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.vm-settings-badge::before {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--success);
+  content: "";
+}
+
+/* Status, toolbar and messages: the full-width rows of a card. */
+
+.vm-settings-status,
+.vm-settings-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 4px 8px;
+  min-height: 40px;
+  padding: 6px 14px;
+}
+
+.vm-settings-status {
+  flex-wrap: wrap;
+}
+
+.vm-settings-status__dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--muted-foreground);
+}
+
+.vm-settings-status[data-tone="ok"] .vm-settings-status__dot {
+  background: var(--success);
+}
+
+.vm-settings-status[data-tone="warn"] .vm-settings-status__dot {
+  background: var(--warning);
+}
+
+.vm-settings-status__label {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.vm-settings-status__detail,
+.vm-settings-toolbar__caption {
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
+.vm-settings-status__detail {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.vm-settings-toolbar {
+  justify-content: space-between;
+  padding-right: 10px;
+}
+
+.vm-settings-toolbar .vm-settings-btn {
+  height: 26px;
+}
+
+.vm-settings-message {
+  margin: 0;
+  padding: 9px 14px;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.vm-settings-message--error {
+  background: color-mix(in srgb, var(--destructive) 7%, transparent);
+  color: var(--destructive);
+}
+
+/* Disclosure rows */
+
+.vm-settings-disclosure {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 14px;
+  /* A button resets its border, so the card's hairline is set again here. */
+  border: 0;
+  border-top: 1px solid var(--border-seam, var(--border));
+  border-radius: 0;
+  background: transparent;
+  color: var(--foreground);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.vm-settings-disclosure:hover {
+  background: var(--state-hover);
+}
+
+.vm-settings-disclosure__chevron {
+  flex: 0 0 auto;
+  color: var(--muted-foreground);
+  transition: transform 140ms ease;
+}
+
+.vm-settings-disclosure[aria-expanded="true"] .vm-settings-disclosure__chevron {
+  transform: rotate(90deg);
+}
+
+.vm-settings-disclosure__label {
+  flex: 0 0 auto;
+  font-weight: 500;
+}
+
+.vm-settings-disclosure__summary {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Connection plugins */
+
+.vm-settings-plugins {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 12px 14px 14px 36px;
+}
+
+.vm-settings-plugin {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.vm-settings-plugin + .vm-settings-plugin {
+  padding-top: 16px;
+  border-top: 1px solid var(--border-seam, var(--border));
+}
+
+.vm-settings-plugin__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+}
+
+.vm-settings-plugin__note {
+  color: var(--subtle-foreground, var(--muted-foreground));
+  font-size: 12px;
+}
+
+.vm-settings-command {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 3px 3px 3px 10px;
+  border: 1px solid var(--border-seam, var(--border));
+  border-radius: var(--radius-md, 6px);
+  background: var(--background);
+}
+
+.vm-settings-command__text {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 3px 0;
+  color: var(--foreground);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+/* Narrow settings column: the control drops under its label. */
+@container vm-settings (max-width: 560px) {
+  .vm-settings-row:not(.vm-settings-row--inline) {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .vm-settings-row:not(.vm-settings-row--inline) .vm-settings-row__control {
+    justify-content: flex-start;
+    width: 100%;
+  }
+
+  .vm-settings-row--nested,
+  .vm-settings-plugins {
+    padding-left: 14px;
+  }
+
+  .vm-settings-disclosure__summary {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vm-settings-select select,
+  .vm-settings-input,
+  .vm-settings-btn,
+  .vm-settings-switch,
+  .vm-settings-switch__thumb,
+  .vm-settings-disclosure,
+  .vm-settings-disclosure__chevron {
+    transition: none;
+  }
+}
