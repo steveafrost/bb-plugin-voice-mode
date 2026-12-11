@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+Fixes from a bug hunt against bb 0.52.
+
+- Float the away-from-thread pill when the sidebar is collapsed. bb keeps a collapsed sidebar in the DOM at full width (inert and invisible in Rail mode, off the left edge in List mode), and the pill was placed inside it, out of sight and out of reach, while the session kept listening.
+- Put the pill above the sidebar footer in List mode, where the footer is part of the sidebar body, instead of below Settings.
+- Find bb's dictation mic under every label it takes: with a microphone warning or an unsupported browser it is no longer "Start voice input", and it then stayed on screen beside the live pill.
+- Leave bb's send button alone while it is sending a message or uploading a file, instead of flashing the waveform over its spinner.
+- Clear "waiting for you" once you answer the agent's question in bb. bb sends no event for that, so the session kept reporting a question as open: messages were announced as queued behind it, and the session ended after 5 idle minutes instead of waiting for the agent.
+- Stop announcing a turn you stopped by voice as a finished one.
+- Always close the upstream voice connection when a session ends, even if the browser socket is already closing, and start the idle timer only once the socket opens.
+- Make `stop()` and the next `start()` wait for a teardown in progress, so two runs never hold the microphone at once, and put the pill away when a restart is cancelled while it waits.
+- Compact composer: follow the composer form in the DOM, so the button appears when the form mounts late and goes when it leaves, and stop warning during an ordinary thread switch.
+- Model settings: reload the model lists when the connection or the API key changes, ignore answers that arrive out of order, keep a failed read of your saved choices on screen, and retry it from Refresh models.
+- Stop the waveform animating when it has nothing to show: muted, under reduced motion, or in a hidden tab.
+- Hold the waveform button's transitions for two frames, so they cannot start before its first paint.
+
 ## 0.3.7
 
 Fixes from a bug hunt across the composer, the session lifecycle and the realtime backend (#16).
