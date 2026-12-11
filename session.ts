@@ -34,10 +34,16 @@ export class VoiceSession {
   state: VoiceState = OFF;
   private readonly listeners = new Set<() => void>();
   private teardown: (() => Promise<void>) | null = null;
+  /**
+   * The teardown in flight (mic stopping, AudioContext closing), however it
+   * began: stop(), a server ENDED or ERROR, the socket closing. stop() and the
+   * next start() wait for it, so two runs never hold the mic at once. Never rejects.
+   */
+  private stopping: Promise<void> | null = null;
   private player: Player | null = null;
   private micLevel = 0;
   private mounts = 0;
-  /** Counts start() calls; a cleanup that is not the latest run leaves shared state alone. */
+  /** Counts start() calls, to tell one run from the next. */
   private runs = 0;
   /** The run that holds the session, from the first line of start() until it ends; 0 when none. */
   private owner = 0;
@@ -100,7 +106,10 @@ export class VoiceSession {
     this.owner = 0;
     const run = this.teardown;
     this.teardown = null;
-    await run?.();
+    // A teardown already under way (another stop(), or the server ended the
+    // session) has taken `teardown`; wait for that one instead of returning early.
+    if (run) await run();
+    else await this.stopping;
   }
 
   async start() {
@@ -111,6 +120,8 @@ export class VoiceSession {
     const run = ++this.runs;
     this.owner = run;
     for (const other of sessions.values()) if (other !== this) await other.stop();
+    // This session's previous run may still be letting go of the mic and its player.
+    await this.stopping;
     if (this.owner !== run) return;
     if (this.errorTimer) clearTimeout(this.errorTimer);
     this.errorTimer = null;
@@ -125,8 +136,24 @@ export class VoiceSession {
     const send = (message: BrowserToServer) => {
       if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
     };
-    const cleanup = async (next: Phase = "off") => {
-      if (ended) return;
+    let ending: Promise<void> | null = null;
+    const cleanup = (next: Phase = "off"): Promise<void> => {
+      // A second caller waits for the teardown already running.
+      if (ending) return ending;
+      if (ended) return Promise.resolve();
+      const work = release(next);
+      const settled = work.then(
+        () => {},
+        () => {},
+      );
+      ending = settled;
+      this.stopping = settled;
+      void settled.then(() => {
+        if (this.stopping === settled) this.stopping = null;
+      });
+      return work;
+    };
+    const release = async (next: Phase) => {
       ended = true;
       bargeInActive = false;
       quietChunks = 0;
@@ -139,8 +166,10 @@ export class VoiceSession {
       if (this.player === player) this.player = null;
       await stopMic?.();
       await closePlayer;
-      // A restart during the awaits above owns the state now.
-      if (this.runs !== run) return;
+      // A restart that claimed the session during the awaits above owns the
+      // state now. One that was cancelled while it waited does not: then this
+      // run still has to put the phase back, or the pill stays up with no session.
+      if (this.owner) return;
       this.micLevel = 0;
       this.set({ phase: next, muted: false, ...(next === "off" ? { caption: "" } : {}) });
       if (next === "error") this.errorTimer = setTimeout(() => this.dismissError(), ERROR_DISMISS_MS);
