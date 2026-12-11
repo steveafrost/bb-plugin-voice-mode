@@ -10,13 +10,22 @@
    the mic) left of where send sits. On a touch device bb puts its dictation
    mic in this group while the composer is empty and drops the one beside it,
    so leave the group alone then: the waveform sits next to bb's mic. While
-   live the pill stands in for the mic, so the whole group goes as before. */
-[data-voice-mode-send] [data-promptbox-submit-group]:not(:has(button[aria-label="Start voice input"])),
+   live the pill stands in for the mic, so the whole group goes as before.
+
+   bb's mic is matched under every label it takes (see MIC_BUTTON_SELECTOR in
+   dom.ts, which this repeats): "Start voice input", "Microphone warning: open
+   voice preferences" while bb has a warning to show, the reason ("Voice input
+   is not supported…") when dictation is unavailable, and by its description.
+
+   A send button that is busy (a message going out, a file uploading) keeps its
+   group too: the draft is already empty then, and the waveform must not take
+   the spinner's place. */
+[data-voice-mode-send] [data-promptbox-submit-group]:not(:has(button:is([aria-label="Start voice input"], [aria-label^="Microphone warning"], [aria-label^="Voice input "], [aria-description*="voice preferences"]))):not(:has([aria-busy="true"])),
 [data-voice-mode-send][data-voice-mode-live] [data-promptbox-submit-group] {
   display: none;
 }
 
-[data-voice-mode-live] span:has(> button[aria-label="Start voice input"]) {
+[data-voice-mode-live] span:has(> button:is([aria-label="Start voice input"], [aria-label^="Microphone warning"], [aria-label^="Voice input "], [aria-description*="voice preferences"])) {
   display: none;
 }
 
@@ -55,7 +64,8 @@
   }
 }
 
-/* Our row at the bottom of the sidebar panel body: inset like bb's footer (p-2), no shrink. */
+/* Our row at the bottom of the sidebar panel body: inset like bb's footer (p-2), no shrink.
+   No bottom padding: what sits below it (the footer, in or under the body) brings its own. */
 [data-voice-mode-sidebar-slot] {
   flex-shrink: 0;
   padding: 8px 8px 0;
