@@ -18,22 +18,46 @@
 //   realtime proxy or an AI gateway), found with rpc discovery; or
 // - an OpenAI API key set in this plugin's settings, sent only to OpenAI.
 //
+// Settings live in the plugin's own storage, not in bb's flat Configuration
+// form, so the settings page can group them and show only what applies. The
+// API key is a 0600 file in the plugin's directory and never leaves the
+// backend: no rpc, realtime payload or CLI output carries it. Values saved by
+// an older version move over once, at startup.
+//
 // Agent output reaches the voice model, so treat it as untrusted: it never goes
 // in the system instructions, responses the backend starts (bb updates, tool
 // follow-ups) cannot call tools, and the user gets one send_to_agent per thing
 // they say.
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import {
+  PluginCliError,
+  cliCommand,
+  defineCli,
+  type BbPluginApi,
+  type PluginCliResult,
+  type PluginSettingDescriptor,
+} from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
+  CONNECTIONS,
+  CONNECTION_SETTINGS_CHANNEL,
   DEFAULT_REALTIME_MODEL,
   DEFAULT_TRANSCRIBE_MODEL,
-  CONNECTION_SETTINGS_CHANNEL,
+  DEFAULT_VOICE_SETTINGS,
+  MESSAGE_TEXTS,
   MODEL_SETTINGS_CHANNEL,
+  SETTINGS_CHANNEL,
+  VOICES,
   VoiceModelOptionSchema,
   VoiceModelSelectionSchema,
+  VoiceSettingsSchema,
+  WIDGET_STYLES,
   voiceModeRpcContract,
   type VoiceModelOption,
   type VoiceModelSelection,
+  type VoiceSettings,
+  type VoiceSettingsSnapshot,
 } from "./contract";
 import {
   LIVE_COMMENTARY_DEFER_MS,
@@ -55,7 +79,7 @@ import {
   type MessageText,
 } from "./live";
 
-export { voiceModeRpcContract };
+export { CONNECTIONS, VOICES, voiceModeRpcContract };
 
 const PLUGIN_ID = "voice-mode";
 const MAX_OUTPUT_CHARS = 2500;
@@ -72,6 +96,16 @@ const MAX_AUDIO_FRAME = 256 * 1024;
 const OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime";
 const OPENAI_MODELS_URL = "https://api.openai.com/v1/models";
 const MODEL_KV_KEY = "modelSelection";
+const SETTINGS_KV_KEY = "voiceSettings";
+/** Set once the values an older version kept in bb's settings form have moved to SETTINGS_KV_KEY. */
+const SETTINGS_MIGRATED_KEY = `${SETTINGS_KV_KEY}:legacy-settings-migrated`;
+/** Set once the API key an older version (or a host without a plugin directory) kept in bb's settings is in the key file. */
+const SECRET_MIGRATED_KEY = `${SETTINGS_KV_KEY}:secret-in-file`;
+const API_KEY_FILE = "openai-api-key";
+const SETTING_KEYS = ["connection", "voice", "widgetStyle", "messageText", "prefixMessages"] as const;
+const MODEL_KEYS = ["realtimeModel", "transcribeModel", "delegationModel"] as const;
+const CONFIG_KEYS = [...SETTING_KEYS, ...MODEL_KEYS, "openaiApiKey"] as const;
+type ConfigKey = (typeof CONFIG_KEYS)[number];
 const OPENAI_REALTIME_PATTERN = /^gpt-(?:realtime|live)/i;
 const NON_CHAT_REALTIME_PATTERN = /(?:whisper|translate|transcribe)/i;
 const OPENAI_TRANSCRIBE_PATTERN = /(?:^whisper-|-transcribe(?:$|-)|^gpt-transcribe(?:$|-))/i;
@@ -89,8 +123,80 @@ const CONNECTION_RPC = "realtimeConnection";
 const DELEGATION_SPEECH_SLACK_MS = 200;
 const MAX_FOLLOW_UP_REFUSALS = 2;
 
-export const VOICES = ["marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"] as const;
-export const CONNECTIONS = ["auto", "plugin", "openai-api-key"] as const;
+/**
+ * The fields an older version kept in bb's settings form. They are declared
+ * only while their values still have to be read out of it: bb draws a flat
+ * Configuration card for whatever a plugin declares.
+ */
+const LEGACY_SETTINGS: Record<(typeof SETTING_KEYS)[number], PluginSettingDescriptor> = {
+  connection: {
+    type: "select",
+    label: "Connection",
+    description: "Moved to the Connection section below.",
+    options: [...CONNECTIONS],
+    default: DEFAULT_VOICE_SETTINGS.connection,
+  },
+  voice: {
+    type: "select",
+    label: "Voice",
+    description: "Moved to the Voice & behavior section below.",
+    options: [...VOICES],
+    default: DEFAULT_VOICE_SETTINGS.voice,
+  },
+  widgetStyle: {
+    type: "select",
+    label: "Sidebar widget",
+    description: "Moved to the Voice & behavior section below.",
+    options: [...WIDGET_STYLES],
+    default: DEFAULT_VOICE_SETTINGS.widgetStyle,
+  },
+  messageText: {
+    type: "select",
+    label: "Messages to agent",
+    description: "Moved to the Voice & behavior section below.",
+    options: [...MESSAGE_TEXTS],
+    default: DEFAULT_VOICE_SETTINGS.messageText,
+  },
+  prefixMessages: {
+    type: "boolean",
+    label: "Tag spoken messages",
+    description: "Moved to the Voice & behavior section below.",
+    default: DEFAULT_VOICE_SETTINGS.prefixMessages,
+  },
+};
+
+const LEGACY_API_KEY: PluginSettingDescriptor = {
+  type: "string",
+  label: "OpenAI API key",
+  description:
+    "Used when Connection is OpenAI API key, or as the automatic fallback when no connection plugin is available. Audio goes straight to OpenAI. Stored on the bb server host only.",
+  secret: true,
+};
+
+/** Read stored settings, keeping each valid field and defaulting the rest. */
+function parseVoiceSettings(raw: unknown): VoiceSettings {
+  const source: Record<string, unknown> = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const connection = VoiceSettingsSchema.shape.connection.safeParse(source.connection);
+  const voice = VoiceSettingsSchema.shape.voice.safeParse(source.voice);
+  const widgetStyle = VoiceSettingsSchema.shape.widgetStyle.safeParse(source.widgetStyle);
+  const messageText = VoiceSettingsSchema.shape.messageText.safeParse(source.messageText);
+  return {
+    connection: connection.success ? connection.data : DEFAULT_VOICE_SETTINGS.connection,
+    voice: voice.success ? voice.data : DEFAULT_VOICE_SETTINGS.voice,
+    widgetStyle: widgetStyle.success ? widgetStyle.data : DEFAULT_VOICE_SETTINGS.widgetStyle,
+    messageText: messageText.success ? messageText.data : DEFAULT_VOICE_SETTINGS.messageText,
+    prefixMessages:
+      typeof source.prefixMessages === "boolean" ? source.prefixMessages : DEFAULT_VOICE_SETTINGS.prefixMessages,
+  };
+}
+
+function isMissingFile(error: unknown): boolean {
+  return error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR");
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
 
 const ProviderModelsOutput = z.object({
   scope: z.string().optional(),
@@ -247,78 +353,190 @@ function needsConfiguration(message: string): Error {
 
 export default async function plugin(bb: BbPluginApi) {
   const kv = bb.storage.kv;
-  const migrationKey = `${MODEL_KV_KEY}:legacy-settings-migrated`;
-  const migrationPending = (await kv.get<boolean>(migrationKey)) !== true;
-  const readLegacy = migrationPending && (await kv.get(MODEL_KV_KEY)) === undefined;
-  const settings = bb.settings.define({
-    connection: {
-      type: "select",
-      label: "Connection",
-      description:
-        "auto: prefer a realtime connection plugin, if one is installed, such as a company realtime proxy; use the OpenAI API key if none is available or connection resolution fails. plugin: never fall back to the key. openai-api-key: use only the key. Known plugins: realtime-gateway (github.com/steveafrost/bb-plugin-realtime-gateway) and codex-realtime (github.com/gpambrozio/bb-plugins, for ChatGPT subscriptions).",
-      options: [...CONNECTIONS],
-      default: "auto",
-    },
-    openaiApiKey: {
-      type: "string",
-      label: "OpenAI API key",
-      description: "Used in openai-api-key mode, or as the auto fallback when no plugin connection is available or resolution fails; audio goes straight to OpenAI. Stored on the bb server host only.",
-      secret: true,
-    },
-    voice: { type: "select", label: "Voice", options: [...VOICES], default: "marin" },
-    widgetStyle: {
-      type: "select",
-      label: "Away-from-thread widget",
-      description: "The pill shown in the sidebar while you're away from the voice chat's thread. Detailed (default): the thread's name, status, mute, end. Compact: one line without the name.",
-      options: ["detailed", "compact"],
-      default: "detailed",
-    },
-    messageText: {
-      type: "select",
-      label: "What gets sent to the agent",
-      description:
-        "verbatim (default): your words as transcribed, filler and mishearings included. rewritten: the voice model writes the request as a clean instruction, which can drift from what you said. Applies to the next voice chat.",
-      options: ["verbatim", "rewritten"],
-      default: "verbatim",
-    },
-    prefixMessages: {
-      type: "boolean",
-      label: "Start spoken messages with [Voice Mode]",
-      description: "Off by default. When on, the agent can tell a spoken message from a typed one (and the voice-mode skill asks it to confirm risky actions in text).",
-      default: false,
-    },
-    // The SDK reads only declared keys. Do not register these again after migration.
-    ...(readLegacy
+  const modelMigrationKey = `${MODEL_KV_KEY}:legacy-settings-migrated`;
+  const modelMigrationPending = (await kv.get<boolean>(modelMigrationKey)) !== true;
+  const readLegacyModel = modelMigrationPending && (await kv.get(MODEL_KV_KEY)) === undefined;
+
+  // The plugin's own directory, on hosts that have one (bb 0.52 and later).
+  // Without it the key stays in bb's secret setting: it never goes into kv.
+  const storage = bb.storage as { experimental_directory?: () => string };
+  const secretStorageMode: VoiceSettingsSnapshot["secretStorageMode"] =
+    typeof storage.experimental_directory === "function" ? "file" : "legacy-settings";
+  const apiKeyPath = () => join(storage.experimental_directory!(), API_KEY_FILE);
+
+  const settingsMigrationPending = (await kv.get<boolean>(SETTINGS_MIGRATED_KEY)) !== true;
+  const secretMigrationPending = secretStorageMode === "file" && (await kv.get<boolean>(SECRET_MIGRATED_KEY)) !== true;
+
+  // bb reads only declared keys, and draws a Configuration card for every one
+  // declared. So declare the old fields only on the load that moves them, and
+  // nothing at all once the key has a file of its own.
+  const legacyDescriptors: Record<string, PluginSettingDescriptor> = {
+    ...(settingsMigrationPending ? LEGACY_SETTINGS : {}),
+    ...(settingsMigrationPending || secretMigrationPending || secretStorageMode === "legacy-settings"
+      ? { openaiApiKey: LEGACY_API_KEY }
+      : {}),
+    ...(readLegacyModel
       ? {
           model: {
             type: "select" as const,
             label: "Legacy realtime model (migration only)",
-            description: "Use the Realtime model picker to change this selection.",
+            description: "Use the Realtime voice model picker to change this selection.",
             options: [DEFAULT_REALTIME_MODEL, "gpt-realtime", "gpt-realtime-mini"],
             default: DEFAULT_REALTIME_MODEL,
           },
         }
       : {}),
-  });
+  };
+  const legacy = Object.keys(legacyDescriptors).length > 0 ? bb.settings.define(legacyDescriptors) : null;
+  const legacyHasKey = "openaiApiKey" in legacyDescriptors;
+  /** The key is still in bb's settings because moving it to the file failed on this load. */
+  let keyStillInLegacy = false;
 
-  // The live model lists depend on the connection mode and the API key. The
-  // key is a secret the settings page cannot read, so say when either changes
-  // (never what it changed to) and the page reloads its lists.
-  settings.onChange((next, prev) => {
-    if (next.connection !== prev.connection || next.openaiApiKey !== prev.openaiApiKey) {
-      bb.realtime.publish(CONNECTION_SETTINGS_CHANNEL, { at: Date.now() });
+  const legacyApiKey = async (): Promise<string> => {
+    if (!legacy || !legacyHasKey) return "";
+    const value = (await legacy.get()).openaiApiKey;
+    return typeof value === "string" ? value.trim() : "";
+  };
+
+  async function clearLegacyApiKey(): Promise<void> {
+    try {
+      await legacy?.experimental_set?.({ openaiApiKey: null });
+    } catch (error) {
+      bb.log.warn(`voice settings: could not clear the API key from bb's settings: ${errorMessage(error)}`);
     }
-  });
+  }
 
-  if (migrationPending) {
-    if (readLegacy) {
-      const { model } = await settings.get();
-      if (model && model !== DEFAULT_REALTIME_MODEL && (await kv.get(MODEL_KV_KEY)) === undefined) {
+  async function readApiKey(): Promise<string> {
+    if (secretStorageMode !== "file") return legacyApiKey();
+    try {
+      const key = (await readFile(apiKeyPath(), "utf8")).trim();
+      if (key) return key;
+    } catch (error) {
+      if (!isMissingFile(error)) throw error;
+    }
+    return keyStillInLegacy ? legacyApiKey() : "";
+  }
+
+  /** Write the key to its 0600 file, or delete the file when there is no key. */
+  async function writeApiKeyFile(apiKey: string | null): Promise<boolean> {
+    const key = apiKey?.trim() ?? "";
+    const path = apiKeyPath();
+    if (!key) {
+      await rm(path).catch((error: unknown) => {
+        if (!isMissingFile(error)) throw error;
+      });
+      return false;
+    }
+    await mkdir(storage.experimental_directory!(), { recursive: true, mode: 0o700 });
+    await writeFile(path, key, { mode: 0o600 });
+    // The mode above applies only to a file this call created.
+    await chmod(path, 0o600);
+    return true;
+  }
+
+  const announceSettings = () => bb.realtime.publish(SETTINGS_CHANNEL, { at: Date.now() });
+  // The live model lists depend on the connection mode and the API key, so
+  // say when either changes (never what it changed to) and the page reloads them.
+  const announceConnection = () => bb.realtime.publish(CONNECTION_SETTINGS_CHANNEL, { at: Date.now() });
+
+  const loadSettings = async (): Promise<VoiceSettings> => parseVoiceSettings(await kv.get<unknown>(SETTINGS_KV_KEY));
+
+  // One write at a time: each reads the stored values before it changes them.
+  let settingsWrite: Promise<unknown> = Promise.resolve();
+  function saveSettings(patch: Partial<VoiceSettings>): Promise<VoiceSettings> {
+    const write = settingsWrite.then(async () => {
+      const current = await loadSettings();
+      const next = parseVoiceSettings({
+        ...current,
+        ...Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)),
+      });
+      await kv.set(SETTINGS_KV_KEY, next);
+      announceSettings();
+      if (next.connection !== current.connection) announceConnection();
+      return next;
+    });
+    settingsWrite = write.catch(() => {});
+    return write;
+  }
+
+  async function setApiKey(apiKey: string | null): Promise<boolean> {
+    if (secretStorageMode !== "file") {
+      throw new Error(
+        "This bb version keeps the OpenAI API key in the plugin's Configuration field. Change it there, or update bb.",
+      );
+    }
+    const saved = await writeApiKeyFile(apiKey);
+    if (!saved) keyStillInLegacy = false;
+    announceSettings();
+    announceConnection();
+    return saved;
+  }
+
+  if (legacy) {
+    if (settingsMigrationPending) {
+      const [values, stored] = await Promise.all([legacy.get(), kv.get<unknown>(SETTINGS_KV_KEY)]);
+      // Anything already stored is newer than the form it came from.
+      await kv.set(
+        SETTINGS_KV_KEY,
+        parseVoiceSettings({
+          ...Object.fromEntries(SETTING_KEYS.map((key) => [key, values[key]])),
+          ...(stored && typeof stored === "object" ? stored : {}),
+        }),
+      );
+    }
+    if (secretMigrationPending) {
+      try {
+        const key = await legacyApiKey();
+        if (key) {
+          // A key the user already saved to the file wins over the old one.
+          if (!(await readApiKey())) await writeApiKeyFile(key);
+          await clearLegacyApiKey();
+        }
+        await kv.set(SECRET_MIGRATED_KEY, true);
+      } catch (error) {
+        // Keep using the key where it is, and try the move again on the next load.
+        keyStillInLegacy = true;
+        bb.log.warn(`voice settings: could not move the API key to its file: ${errorMessage(error)}`);
+      }
+    }
+    if (modelMigrationPending && readLegacyModel) {
+      const { model } = await legacy.get();
+      if (typeof model === "string" && model && model !== DEFAULT_REALTIME_MODEL && (await kv.get(MODEL_KV_KEY)) === undefined) {
         await kv.set(MODEL_KV_KEY, { realtimeModel: model });
       }
     }
-    await kv.set(migrationKey, true);
+
+    // The old form stays on screen until the next load (and the key field for
+    // good on a host without a plugin directory): follow what is typed into it.
+    legacy.onChange((next, prev) => {
+      const patch: Record<string, unknown> = {};
+      for (const key of SETTING_KEYS) {
+        if (key in legacyDescriptors && next[key] !== prev[key]) patch[key] = next[key];
+      }
+      if (Object.keys(patch).length > 0) {
+        void saveSettings(patch as Partial<VoiceSettings>).catch((error: unknown) => {
+          bb.log.warn(`voice settings: could not save a change made in bb's settings: ${errorMessage(error)}`);
+        });
+      }
+      if (!legacyHasKey || next.openaiApiKey === prev.openaiApiKey) return;
+      if (secretStorageMode !== "file") {
+        announceSettings();
+        announceConnection();
+        return;
+      }
+      // A key typed into the old field belongs in the file. A cleared field
+      // (this move clears it too) leaves the file alone.
+      const key = typeof next.openaiApiKey === "string" ? next.openaiApiKey.trim() : "";
+      if (!key) return;
+      void setApiKey(key)
+        .then(clearLegacyApiKey)
+        .catch((error: unknown) => {
+          bb.log.warn(`voice settings: could not move the API key to its file: ${errorMessage(error)}`);
+        });
+    });
   }
+  if (settingsMigrationPending) await kv.set(SETTINGS_MIGRATED_KEY, true);
+  if (modelMigrationPending) await kv.set(modelMigrationKey, true);
 
   // One live session per bb server: starting another ends the last.
   let endActiveSession: (() => void) | null = null;
@@ -386,6 +604,25 @@ export default async function plugin(bb: BbPluginApi) {
     return methods.find((entry) => entry.method === CONNECTION_RPC && entry.pluginId !== PLUGIN_ID);
   }
 
+  /** Every installed plugin that offers a realtime connection, in the order sessions would ask them. */
+  async function detectConnectionPlugins(): Promise<Array<{ pluginId: string }>> {
+    try {
+      const methods = await bb.sdk.plugins.experimental_discoverRpc({ method: CONNECTION_RPC });
+      const ids = methods
+        .filter((entry) => entry.method === CONNECTION_RPC && entry.pluginId !== PLUGIN_ID)
+        .map((entry) => entry.pluginId);
+      return [...new Set(ids)].map((pluginId) => ({ pluginId }));
+    } catch (error) {
+      bb.log.debug(`voice settings: could not discover connection plugins: ${errorMessage(error)}`);
+      return [];
+    }
+  }
+
+  async function settingsSnapshot(): Promise<VoiceSettingsSnapshot> {
+    const [values, key, detectedPlugins] = await Promise.all([loadSettings(), readApiKey(), detectConnectionPlugins()]);
+    return { ...values, hasOpenaiApiKey: Boolean(key), secretStorageMode, detectedPlugins };
+  }
+
   const outdatedModelListMessage = (pluginId: string) =>
     `The ${pluginId} plugin provides the voice connection but no model list. Update it if a newer version lists models. Calls still work with the saved model.`;
 
@@ -394,7 +631,7 @@ export default async function plugin(bb: BbPluginApi) {
     refresh = false,
     sourceOverride?: (typeof CONNECTIONS)[number],
   ): Promise<{ models: VoiceModelOption[]; latestModelsOnly?: boolean }> {
-    const { connection, openaiApiKey } = await settings.get();
+    const [{ connection }, openaiApiKey] = await Promise.all([loadSettings(), readApiKey()]);
     const mode = sourceOverride ?? connection;
     let outdatedProvider: string | null = null;
 
@@ -417,7 +654,7 @@ export default async function plugin(bb: BbPluginApi) {
           },
           outputSchema: ProviderModelsOutput,
         }).catch((error: unknown) => {
-          if (mode !== "auto" || !openaiApiKey?.trim()) throw error;
+          if (mode !== "auto" || !openaiApiKey) throw error;
           const message = error instanceof Error ? error.message : String(error);
           bb.log.warn(`voice models: ${provider.pluginId} could not list models: ${message}; using the OpenAI API key`);
           return null;
@@ -444,7 +681,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }
 
-    const key = openaiApiKey?.trim();
+    const key = openaiApiKey;
     if (!key) {
       throw new Error(
         mode === "openai-api-key"
@@ -492,7 +729,176 @@ export default async function plugin(bb: BbPluginApi) {
     "models.list": async ({ scope, refresh }) => listLiveModels(scope, refresh === true),
     "modelSettings.get": () => loadModelSelection(),
     "modelSettings.set": (patch) => saveModelSelection(patch),
+    "settings.get": () => settingsSnapshot(),
+    "settings.set": async (patch) => {
+      await saveSettings(patch);
+      return settingsSnapshot();
+    },
+    "apiKey.set": async ({ apiKey }) => ({ hasOpenaiApiKey: await setApiKey(apiKey) }),
   });
+
+  // `bb voice-mode config`: everything the settings page edits, for scripts and agents.
+  const isConfigKey = (key: string): key is ConfigKey => (CONFIG_KEYS as readonly string[]).includes(key);
+  const configKey = (key: string): ConfigKey => {
+    if (isConfigKey(key)) return key;
+    throw new PluginCliError(`unknown setting "${key}"`, {
+      code: "invalid_value",
+      hint: `Settings: ${CONFIG_KEYS.join(", ")}.`,
+    });
+  };
+  const oneOf = <T extends string>(key: string, value: string, allowed: readonly T[]): T => {
+    const match = allowed.find((option) => option === value);
+    if (match !== undefined) return match;
+    throw new PluginCliError(`${key} must be one of: ${allowed.join(", ")}`, { code: "invalid_value" });
+  };
+  const booleanValue = (key: string, value: string): boolean => {
+    const word = value.toLowerCase();
+    if (["true", "on", "yes", "1"].includes(word)) return true;
+    if (["false", "off", "no", "0"].includes(word)) return false;
+    throw new PluginCliError(`${key} must be true or false`, { code: "invalid_value" });
+  };
+
+  /** Every setting as the CLI shows it. The API key is only ever "set" or "not set". */
+  async function configValues() {
+    const [snapshot, models] = await Promise.all([settingsSnapshot(), loadModelSelection()]);
+    const { hasOpenaiApiKey, secretStorageMode: _mode, detectedPlugins, ...values } = snapshot;
+    return {
+      ...values,
+      ...models,
+      openaiApiKey: hasOpenaiApiKey ? ("set" as const) : ("not set" as const),
+      connectionPlugins: detectedPlugins.map((plugin) => plugin.pluginId),
+    };
+  }
+
+  async function configResult(json: boolean, message?: string): Promise<PluginCliResult> {
+    const values = await configValues();
+    if (json) return { exitCode: 0, stdout: `${JSON.stringify(values, null, 2)}\n` };
+    if (message) return { exitCode: 0, stdout: `${message}\n` };
+    const shown: Record<string, string> = {
+      ...Object.fromEntries(CONFIG_KEYS.map((key) => [key, String(values[key])])),
+      realtimeModel: values.realtimeModel || "(connection default)",
+      delegationModel: values.delegationModel || "(auto)",
+      connectionPlugins: values.connectionPlugins.join(", ") || "(none installed)",
+    };
+    const width = Math.max(...Object.keys(shown).map((key) => key.length));
+    const lines = Object.entries(shown).map(([key, value]) => `${key.padEnd(width)}  ${value}`);
+    return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
+  }
+
+  async function writeConfigApiKey(apiKey: string | null): Promise<void> {
+    if (secretStorageMode === "file") {
+      await setApiKey(apiKey);
+      return;
+    }
+    if (!legacy || typeof legacy.experimental_set !== "function") {
+      throw new PluginCliError("this bb version can only change the OpenAI API key in Settings → Plugins → Voice Mode", {
+        code: "unsupported",
+      });
+    }
+    // The settings listener announces the change.
+    await legacy.experimental_set({ openaiApiKey: apiKey?.trim() || null });
+  }
+
+  async function writeConfig(key: ConfigKey, value: string | null): Promise<void> {
+    switch (key) {
+      case "connection":
+        await saveSettings({ connection: value === null ? DEFAULT_VOICE_SETTINGS.connection : oneOf(key, value, CONNECTIONS) });
+        return;
+      case "voice":
+        await saveSettings({ voice: value === null ? DEFAULT_VOICE_SETTINGS.voice : oneOf(key, value, VOICES) });
+        return;
+      case "widgetStyle":
+        await saveSettings({ widgetStyle: value === null ? DEFAULT_VOICE_SETTINGS.widgetStyle : oneOf(key, value, WIDGET_STYLES) });
+        return;
+      case "messageText":
+        await saveSettings({ messageText: value === null ? DEFAULT_VOICE_SETTINGS.messageText : oneOf(key, value, MESSAGE_TEXTS) });
+        return;
+      case "prefixMessages":
+        await saveSettings({ prefixMessages: value === null ? DEFAULT_VOICE_SETTINGS.prefixMessages : booleanValue(key, value) });
+        return;
+      case "realtimeModel":
+      case "transcribeModel":
+      case "delegationModel":
+        // Empty is each picker's default: the connection's model, the stock transcriber, automatic delegation.
+        await saveModelSelection({ [key]: value ?? "" });
+        return;
+      case "openaiApiKey":
+        await writeConfigApiKey(value);
+        return;
+    }
+  }
+
+  const jsonOption = { json: { type: "boolean", description: "Print every setting as JSON." } } as const;
+  const keyPositional = {
+    name: "key",
+    description: `One of: ${CONFIG_KEYS.join(", ")}.`,
+    required: true,
+  } as const;
+
+  try {
+    bb.cli.register(
+      defineCli({
+        name: PLUGIN_ID,
+        summary: "Read and change Voice Mode's settings.",
+        commands: {
+          config: cliCommand({
+            summary: "Show every setting.",
+            description: "The OpenAI API key shows as set or not set, never its value.",
+            options: jsonOption,
+            run: ({ options }) => configResult(options.json),
+          }),
+          "config set": cliCommand({
+            summary: "Change one setting.",
+            description:
+              "Pass the OpenAI API key with --value-stdin to keep it out of your shell history. It is stored on the bb host and never printed.",
+            options: {
+              ...jsonOption,
+              value: {
+                type: "string",
+                description: "The new value, instead of the second argument.",
+                stdin: true,
+              },
+            },
+            positionals: [keyPositional, { name: "value", description: "The new value." }],
+            run: async ({ options, positionals }) => {
+              const key = configKey(positionals.key);
+              if (positionals.value !== undefined && options.value !== undefined) {
+                throw new PluginCliError("pass the value once: as an argument or with --value", { code: "invalid_value" });
+              }
+              const value = positionals.value ?? options.value;
+              if (value === undefined) {
+                throw new PluginCliError(`missing a value for ${key}`, {
+                  code: "missing_required",
+                  hint: `To go back to the default, run \`bb ${PLUGIN_ID} config unset ${key}\`.`,
+                });
+              }
+              await writeConfig(key, value.trim());
+              return configResult(
+                options.json,
+                key === "openaiApiKey" ? "Saved the OpenAI API key." : `Set ${key} to ${value.trim() || "its default"}.`,
+              );
+            },
+          }),
+          "config unset": cliCommand({
+            summary: "Reset one setting to its default, or remove the OpenAI API key.",
+            options: jsonOption,
+            positionals: [keyPositional],
+            run: async ({ options, positionals }) => {
+              const key = configKey(positionals.key);
+              await writeConfig(key, null);
+              return configResult(
+                options.json,
+                key === "openaiApiKey" ? "Removed the OpenAI API key." : `Reset ${key} to its default.`,
+              );
+            },
+          }),
+        },
+      }),
+    );
+  } catch (error) {
+    // A host too old for plugin CLIs still gets the settings page.
+    bb.log.warn(`voice settings: could not register the bb ${PLUGIN_ID} command: ${errorMessage(error)}`);
+  }
 
   async function pluginConnection(
     refresh: boolean,
@@ -520,7 +926,11 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function resolveConnection(refresh = false): Promise<RealtimeConnection & { source: string }> {
-    const [{ connection, openaiApiKey }, stored] = await Promise.all([settings.get(), loadStoredModelSelection()]);
+    const [{ connection }, openaiApiKey, stored] = await Promise.all([
+      loadSettings(),
+      readApiKey(),
+      loadStoredModelSelection(),
+    ]);
     const apiKeyRealtimeModel = stored.realtimeModel || DEFAULT_REALTIME_MODEL;
     if (connection !== "openai-api-key") {
       let fromPlugin: (RealtimeConnection & { pluginId: string }) | null = null;
@@ -541,7 +951,7 @@ export default async function plugin(bb: BbPluginApi) {
         throw needsConfiguration("No realtime connection plugin is installed. Install one or use an OpenAI API key.");
       }
     }
-    const key = openaiApiKey?.trim();
+    const key = openaiApiKey;
     if (!key) {
       throw needsConfiguration("Add an OpenAI API key in Voice Mode settings (or install a realtime connection plugin).");
     }
@@ -912,7 +1322,7 @@ export default async function plugin(bb: BbPluginApi) {
               .join("\n");
             if (!text) return "Not sent: the user's words couldn't be transcribed. Ask them to say it again.";
           }
-          const { prefixMessages } = await settings.get();
+          const { prefixMessages } = await loadSettings();
           if (closed) return "Session closed.";
           await bb.sdk.threads.send({
             threadId,
@@ -1427,7 +1837,7 @@ export default async function plugin(bb: BbPluginApi) {
       const { output } = await bb.sdk.threads.output({ threadId });
       const [connection, current, modelSelection] = await Promise.all([
         resolveConnection(),
-        settings.get(),
+        loadSettings(),
         loadModelSelection(),
       ]);
       pickedDelegationModel = modelSelection.delegationModel;
