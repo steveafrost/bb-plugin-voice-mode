@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+A redesigned settings page.
+
+- Replace bb's flat Configuration form with three sections that share one look: **Voice & behavior**, **Connection** and **Models**. Labels are plain words, each row has one line of help, and the page follows bb's theme.
+- Show at the top of Connection what a session would use right now: the connection plugin found, your OpenAI API key, or "Not configured".
+- Show only what the chosen connection mode uses. Plugin-only mode hides the API key, key-only mode hides the connection plugins, and automatic mode tucks away whichever one you do not need. The connection plugins, with a Copy button on each install command, moved into this section.
+- Keep the realtime voice model up front and fold the transcription and delegation models under **Advanced model overrides**, which opens by itself when one is customized or missing from the live catalog.
+- Keep the OpenAI API key in a file only your user can read (mode `0600`) in the plugin's data directory, instead of bb's settings. The settings page and `bb voice-mode config` can save or remove it and never show it. On bb versions without a plugin directory (before 0.52) the key stays in bb's secret setting.
+- Add `bb voice-mode config`, `config set <key> <value>` and `config unset <key>` for every setting, the three models and the API key. It replaces `bb plugin config voice-mode`.
+- Move settings saved by an earlier version over by themselves on the first load. Nothing needs to be set again.
+
 ## 0.3.8
 
 Fixes from a bug hunt against bb 0.52 (#17).

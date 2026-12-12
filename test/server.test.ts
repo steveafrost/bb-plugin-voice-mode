@@ -894,6 +894,8 @@ describe("settings changes", () => {
     await harness.setSettings({ openaiApiKey: "sk-new-secret" });
     expect(signals(harness)).toHaveLength(1);
     await harness.setSettings({ connection: "plugin" });
+    // The connection is saved to plugin storage first, then announced.
+    await flush();
     expect(signals(harness)).toHaveLength(2);
     expect(JSON.stringify(harness.realtimeSignals)).not.toContain("sk-");
   });
@@ -901,6 +903,7 @@ describe("settings changes", () => {
   it("stays quiet for settings the model lists do not depend on", async () => {
     const { harness } = await createHost({});
     await harness.setSettings({ voice: "cedar", widgetStyle: "compact" });
+    await flush();
     expect(signals(harness)).toHaveLength(0);
   });
 });

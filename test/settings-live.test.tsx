@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-// The model pickers against a live page: settings that change under them, RPCs
-// that fail, and answers that come back out of order.
+// The model pickers against a live page: a connection that changes under them,
+// RPCs that fail, and answers that come back out of order.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,11 +8,9 @@ import { VoiceModeModelSettings } from "../settings";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-type Values = Record<string, string | number | boolean> | undefined;
 type Deferred = { resolve(value: unknown): void; reject(error: unknown): void };
 
 const host = vi.hoisted(() => ({
-  values: undefined as Record<string, string | number | boolean> | undefined,
   channels: new Map<string, () => void>(),
   call: null as unknown as (method: string, input: unknown) => Promise<unknown>,
   rpc: { call: (method: string, input: unknown) => host.call(method, input) },
@@ -24,7 +22,6 @@ vi.mock("@get-bb/plugin-sdk/app", () => ({
   useRealtime: (channel: string, handler: () => void) => {
     host.channels.set(channel, handler);
   },
-  useSettings: () => ({ values: host.values, isLoading: host.values === undefined }),
 }));
 
 const SELECTION = { realtimeModel: "", transcribeModel: "gpt-4o-mini-transcribe", delegationModel: "" };
@@ -57,23 +54,30 @@ const failSelection = (n: number, message: string) =>
 
 let root: Root;
 let container: HTMLElement;
-const render = (values: Values) =>
+const render = () =>
   act(async () => {
-    host.values = values;
     root.render(<VoiceModeModelSettings />);
   });
 const signal = (channel: string) => act(async () => host.channels.get(channel)!());
+/** What the backend sends when the connection mode or the API key changes. */
+const connectionChanged = () => signal("voice-mode:connection-settings");
 const realtimeOptions = () =>
   Array.from(container.querySelectorAll<HTMLOptionElement>("#vm-realtime-model option")).map((option) => option.value);
 const selects = () => Array.from(container.querySelectorAll("select"));
 /** The page's own errors; each picker can also complain, below its select, about a model it cannot list. */
-const errors = () => Array.from(container.querySelectorAll(".space-y-4 > p.text-destructive")).map((el) => el.textContent);
-const refreshButton = () => container.querySelector("button")!;
+const errors = () => Array.from(container.querySelectorAll(".vm-settings-message--error")).map((el) => el.textContent);
+const refreshButton = () => container.querySelector<HTMLButtonElement>(".vm-settings-toolbar button")!;
+const caption = () => container.querySelector(".vm-settings-toolbar__caption")!.textContent;
+const advanced = () =>
+  Array.from(container.querySelectorAll<HTMLButtonElement>(".vm-settings-disclosure")).find((button) =>
+    button.textContent!.includes("Advanced model overrides"),
+  )!;
+const advancedOpen = () => advanced().getAttribute("aria-expanded") === "true";
+const notes = () => Array.from(container.querySelectorAll(".vm-settings-note")).map((el) => el.textContent);
 const clickRefresh = () => act(async () => refreshButton().click());
 
 beforeEach(() => {
   calls = [];
-  host.values = undefined;
   host.channels.clear();
   host.call = (method, input) =>
     new Promise((resolve, reject) => {
@@ -89,73 +93,58 @@ afterEach(() => {
 });
 
 describe("model lists follow the connection settings", () => {
-  it("loads once on mount, not again when the settings arrive", async () => {
-    await render(undefined);
+  it("loads once on mount, and not again when the page re-renders", async () => {
+    await render();
     expect(callsTo("modelSettings.get")).toHaveLength(1);
     expect(listCalls().map((call) => call.input)).toEqual([
       { scope: "realtime", refresh: false },
       { scope: "transcription", refresh: false },
       { scope: "delegation", refresh: false },
     ]);
-    await render({ connection: "auto", voice: "marin" });
+    await render();
     expect(listCalls()).toHaveLength(3);
     expect(callsTo("modelSettings.get")).toHaveLength(1);
   });
 
-  it("does not load twice when the settings are already there on mount", async () => {
-    await render({ connection: "auto" });
-    expect(listCalls()).toHaveLength(3);
-  });
-
-  it.each([
-    ["connection", { connection: "plugin" }],
-    ["openaiApiKey", { connection: "auto", openaiApiKey: "set" }],
-    ["realtimeUrl", { connection: "auto", realtimeUrl: "wss://example.test/v1/realtime" }],
-  ])("reloads the lists, without forcing a refresh, when %s changes", async (_key, next) => {
-    await render({ connection: "auto" });
+  it("reloads the lists, without forcing a refresh, when the connection mode or the API key changes", async () => {
+    await render();
     await answerSelection(0);
     await answerLoad(0, "gpt-realtime");
-    await render(next);
+    await connectionChanged();
     expect(listCalls()).toHaveLength(6);
     expect(load(1).every((call) => call.input.refresh === false)).toBe(true);
     // The saved choices did load: no need to read them again.
     expect(callsTo("modelSettings.get")).toHaveLength(1);
   });
 
-  it("leaves the lists alone when an unrelated setting changes, or the page re-renders", async () => {
-    await render({ connection: "auto", voice: "marin" });
-    await render({ connection: "auto", voice: "cedar", widgetStyle: "compact" });
-    await render({ connection: "auto", voice: "cedar", widgetStyle: "compact" });
-    expect(listCalls()).toHaveLength(3);
-  });
-
-  it("reloads when the backend says the API key changed, which the page cannot read", async () => {
-    await render({ connection: "auto" });
-    await signal("voice-mode:connection-settings");
-    expect(listCalls()).toHaveLength(6);
-    expect(load(1).every((call) => call.input.refresh === false)).toBe(true);
+  it("does not listen for changes to the settings that leave the lists alone", async () => {
+    await render();
+    expect([...host.channels.keys()].sort()).toEqual(["voice-mode:connection-settings", "voice-mode:model-settings"]);
   });
 
   it("replaces a stale error and an empty list once the connection is fixed", async () => {
-    await render({ connection: "plugin" });
+    await render();
     await answerSelection(0);
     await failLoad(0, "No connection plugin installed.");
     expect(errors()).toEqual(["No connection plugin installed."]);
     expect(realtimeOptions()).toEqual([""]);
 
-    await render({ connection: "apiKey" });
+    await connectionChanged();
     expect(errors()).toEqual([]);
-    expect(refreshButton().textContent).toBe("Loading...");
+    expect(caption()).toBe("Loading live models...");
+    expect(refreshButton().disabled).toBe(true);
     await answerLoad(1, "gpt-realtime");
     expect(errors()).toEqual([]);
     expect(realtimeOptions()).toEqual(["", "gpt-realtime"]);
-    expect(refreshButton().textContent).toBe("Refresh models");
+    expect(caption()).toBe("Live models from your connection.");
+    expect(refreshButton().textContent).toBe("Refresh");
+    expect(refreshButton().disabled).toBe(false);
   });
 
   it("drops an older load that answers after a newer one", async () => {
-    await render({ connection: "plugin" });
+    await render();
     await answerSelection(0);
-    await render({ connection: "apiKey" });
+    await connectionChanged();
 
     await answerLoad(1, "from-api-key");
     expect(realtimeOptions()).toEqual(["", "from-api-key"]);
@@ -168,13 +157,13 @@ describe("model lists follow the connection settings", () => {
   });
 
   it("drops an older load that fails after a newer one succeeded, and keeps loading until the newer one lands", async () => {
-    await render({ connection: "plugin" });
+    await render();
     await answerSelection(0);
-    await render({ connection: "apiKey" });
+    await connectionChanged();
 
     await failLoad(0, "Missing proxy token");
     expect(errors()).toEqual([]);
-    expect(refreshButton().textContent).toBe("Loading...");
+    expect(refreshButton().disabled).toBe(true);
     await answerLoad(1, "from-api-key");
     expect(errors()).toEqual([]);
     expect(realtimeOptions()).toEqual(["", "from-api-key"]);
@@ -183,16 +172,16 @@ describe("model lists follow the connection settings", () => {
 
 describe("a failed read of the saved choices", () => {
   it("stays on screen, with the pickers locked, after the lists load fine", async () => {
-    await render({ connection: "auto" });
+    await render();
     await failSelection(0, "bb server is restarting.");
     await answerLoad(0, "gpt-realtime");
     expect(errors()).toHaveLength(1);
-    expect(errors()[0]).toMatch(/Could not load your model choices.*bb server is restarting\..*Refresh models to try again/);
+    expect(errors()[0]).toMatch(/Could not load your model choices.*bb server is restarting\..*Refresh to try again/);
     expect(selects().every((select) => select.disabled)).toBe(true);
   });
 
   it("shows beside a list error instead of replacing it or being replaced", async () => {
-    await render({ connection: "auto" });
+    await render();
     await failLoad(0, "OpenAI rejected the API key.");
     await failSelection(0, "bb server is restarting.");
     expect(errors()).toHaveLength(2);
@@ -200,8 +189,8 @@ describe("a failed read of the saved choices", () => {
     expect(errors()[1]).toBe("OpenAI rejected the API key.");
   });
 
-  it("is retried by Refresh models, which unlocks the pickers", async () => {
-    await render({ connection: "auto" });
+  it("is retried by Refresh, which unlocks the pickers", async () => {
+    await render();
     await failSelection(0, "bb server is restarting.");
     await answerLoad(0, "gpt-realtime");
 
@@ -219,14 +208,14 @@ describe("a failed read of the saved choices", () => {
   });
 
   it("is retried when the connection changes, too", async () => {
-    await render({ connection: "auto" });
+    await render();
     await failSelection(0, "bb server is restarting.");
-    await render({ connection: "apiKey" });
+    await connectionChanged();
     expect(callsTo("modelSettings.get")).toHaveLength(2);
   });
 
-  it("is not read again by Refresh models once it has loaded", async () => {
-    await render({ connection: "auto" });
+  it("is not read again by Refresh once it has loaded", async () => {
+    await render();
     await answerSelection(0);
     await answerLoad(0, "gpt-realtime");
     await clickRefresh();
@@ -235,7 +224,7 @@ describe("a failed read of the saved choices", () => {
   });
 
   it("does not overwrite a newer read with an older one that fails late", async () => {
-    await render({ connection: "auto" });
+    await render();
     await signal("voice-mode:model-settings");
     expect(callsTo("modelSettings.get")).toHaveLength(2);
     await answerSelection(1, { ...SELECTION, realtimeModel: "gpt-realtime-mini" });
@@ -248,7 +237,7 @@ describe("a failed read of the saved choices", () => {
 
 describe("saving a choice", () => {
   it("reports a failed save without locking the pickers or hiding the lists", async () => {
-    await render({ connection: "auto" });
+    await render();
     await answerSelection(0);
     await answerLoad(0, "gpt-realtime");
     const select = container.querySelector<HTMLSelectElement>("#vm-realtime-model")!;
@@ -261,5 +250,98 @@ describe("saving a choice", () => {
     expect(errors()).toEqual(["Could not save."]);
     expect(selects().every((s) => !s.disabled)).toBe(true);
     expect(realtimeOptions()).toEqual(["", "gpt-realtime"]);
+  });
+});
+
+describe("advanced model overrides", () => {
+  const choose = (id: string, value: string) =>
+    act(async () => {
+      const select = container.querySelector<HTMLSelectElement>(`#${id}`)!;
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  const loadWith = async (selection: typeof SELECTION, transcription: string[] = [SELECTION.transcribeModel]) => {
+    await render();
+    await answerSelection(0, selection);
+    await act(async () => {
+      for (const call of load(0)) {
+        const scope = call.input.scope as string;
+        call.resolve(
+          scope === "realtime"
+            ? catalog("gpt-realtime-2", "gpt-live-1")
+            : scope === "transcription"
+              ? catalog(...transcription)
+              : catalog("gpt-5-mini"),
+        );
+      }
+    });
+  };
+
+  it("keeps the realtime picker up front and the overrides closed on their defaults", async () => {
+    await loadWith(SELECTION);
+    expect(container.querySelector("#vm-realtime-model")).not.toBeNull();
+    expect(advancedOpen()).toBe(false);
+    expect(advanced().textContent).toContain("Using defaults");
+    expect(container.querySelector("#vm-transcribe-model")).toBeNull();
+    expect(container.querySelector("#vm-delegation-model")).toBeNull();
+  });
+
+  it("opens on a click, and closes again", async () => {
+    await loadWith(SELECTION);
+    await act(async () => advanced().click());
+    expect(advancedOpen()).toBe(true);
+    expect(container.querySelector("#vm-transcribe-model")).not.toBeNull();
+    expect(container.querySelector("#vm-delegation-model")).not.toBeNull();
+    expect(advanced().getAttribute("aria-controls")).toBe(container.querySelector(".vm-settings-group")!.id);
+    await act(async () => advanced().click());
+    expect(advancedOpen()).toBe(false);
+  });
+
+  it.each([
+    ["the transcription model", { ...SELECTION, transcribeModel: "gpt-transcribe" }, "Transcription: gpt-transcribe"],
+    ["the delegation model", { ...SELECTION, delegationModel: "gpt-5-mini" }, "Delegation: gpt-5-mini"],
+  ])("opens by itself when %s is customized, and can still be closed", async (_name, selection, summary) => {
+    await loadWith(selection, ["gpt-4o-mini-transcribe", "gpt-transcribe"]);
+    expect(advancedOpen()).toBe(true);
+    await act(async () => advanced().click());
+    expect(advancedOpen()).toBe(false);
+    // Closed, it still says what is set inside.
+    expect(advanced().textContent).toContain(summary);
+  });
+
+  it("opens by itself when a saved model is missing from the catalog", async () => {
+    // The stock transcriber, which the connection does not offer.
+    await loadWith(SELECTION, ["gpt-transcribe"]);
+    expect(advancedOpen()).toBe(true);
+    expect(container.querySelector(".vm-settings-note--error")!.textContent).toMatch(/not in the live catalog/);
+  });
+
+  it("stays closed while the lists are still loading", async () => {
+    await render();
+    await answerSelection(0);
+    expect(advancedOpen()).toBe(false);
+  });
+
+  it("says which override the chosen realtime model ignores", async () => {
+    await loadWith({ ...SELECTION, realtimeModel: "gpt-live-1" });
+    await act(async () => advanced().click());
+    expect(notes()).toEqual(["Ignored by GPT-Live models."]);
+
+    await choose("vm-realtime-model", "gpt-realtime-2");
+    await act(async () =>
+      callsTo("modelSettings.set")[0]!.resolve({ ...SELECTION, realtimeModel: "gpt-realtime-2" }),
+    );
+    expect(notes()).toEqual(["Only used by GPT-Live models."]);
+
+    await choose("vm-realtime-model", "");
+    await act(async () => callsTo("modelSettings.set")[1]!.resolve(SELECTION));
+    expect(notes()).toEqual([]);
+  });
+
+  it("saves an override picked inside", async () => {
+    await loadWith(SELECTION);
+    await act(async () => advanced().click());
+    await choose("vm-delegation-model", "gpt-5-mini");
+    expect(callsTo("modelSettings.set").map((call) => call.input)).toEqual([{ delegationModel: "gpt-5-mini" }]);
   });
 });

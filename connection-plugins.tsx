@@ -1,10 +1,9 @@
-// Connection plugins panel, rendered by bb below this plugin's settings form
-// (app.slots.settingsSection). The host draws the heading and subheading from
-// the registration; everything below is ours. Content mirrors the README's
-// "Connection plugins" section — keep the two in step.
-import type { PluginSettingsSectionProps } from "@get-bb/plugin-sdk/app";
+// The connection plugins known to work, shown inside the Connection settings
+// section. Content mirrors the README's "Connection plugins" section: keep the
+// two in step.
+import { useEffect, useRef, useState } from "react";
 
-interface ConnectionPlugin {
+export interface ConnectionPlugin {
   readonly name: string;
   /** Secondary label: the plugin id and author, when it is not ours. */
   readonly note?: string;
@@ -17,7 +16,7 @@ interface ConnectionPlugin {
   readonly caveat?: string;
 }
 
-const PLUGINS: readonly ConnectionPlugin[] = [
+export const PLUGINS: readonly ConnectionPlugin[] = [
   {
     name: "Realtime Gateway",
     summary:
@@ -45,42 +44,76 @@ const PLUGINS: readonly ConnectionPlugin[] = [
   },
 ];
 
-export function ConnectionPluginsSection(_props: PluginSettingsSectionProps) {
+/** What the settings page says when more than one connection plugin could answer. */
+export const MULTIPLE_PLUGINS_NOTE =
+  "Only one connection plugin serves a session. If several are installed, Voice Mode uses the first one discovered.";
+
+const COPIED_MS = 1500;
+
+function Command({ command }: { command: string }) {
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (timer.current) clearTimeout(timer.current);
+    },
+    [],
+  );
+
+  const copy = async () => {
+    // Without clipboard access the command is still selectable.
+    const written = navigator.clipboard?.writeText(command);
+    if (!written) return;
+    try {
+      await written;
+    } catch {
+      return;
+    }
+    setCopied(true);
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(() => setCopied(false), COPIED_MS);
+  };
+
   return (
-    <div className="space-y-4 text-xs">
+    <div className="vm-settings-command">
+      <code className="vm-settings-command__text">{command}</code>
+      <button
+        type="button"
+        className="vm-settings-btn vm-settings-btn--small"
+        aria-label={`Copy command: ${command}`}
+        onClick={() => void copy()}
+      >
+        <span aria-live="polite">{copied ? "Copied" : "Copy"}</span>
+      </button>
+    </div>
+  );
+}
+
+/** Each known connection plugin: what it does, how to install it, where its docs are. */
+export function ConnectionPluginList({ id }: { id?: string }) {
+  return (
+    <div id={id} className="vm-settings-plugins">
       {PLUGINS.map((plugin) => (
-        <div key={plugin.name} className="space-y-1.5">
-          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-            <span className="font-medium text-foreground">{plugin.name}</span>
-            {plugin.note ? <span className="text-subtle-foreground">{plugin.note}</span> : null}
+        <div key={plugin.name} className="vm-settings-plugin">
+          <div className="vm-settings-plugin__head">
+            <span className="vm-settings-label">{plugin.name}</span>
+            {plugin.note ? <span className="vm-settings-plugin__note">{plugin.note}</span> : null}
           </div>
-          <p className="text-muted-foreground">{plugin.summary}</p>
-          <code className="block space-y-1 rounded-md bg-state-hover px-2 py-1.5 font-mono text-foreground/80">
-            {plugin.commands.map((command) => (
-              <span key={command} className="block break-all select-all">
-                {command}
-              </span>
-            ))}
-          </code>
-          {plugin.commandsNote ? <p className="text-subtle-foreground">{plugin.commandsNote}</p> : null}
-          <p className="text-muted-foreground">
+          <p className="vm-settings-desc">{plugin.summary}</p>
+          {plugin.commands.map((command) => (
+            <Command key={command} command={command} />
+          ))}
+          {plugin.commandsNote ? <p className="vm-settings-note">{plugin.commandsNote}</p> : null}
+          <p className="vm-settings-desc">
             Docs:{" "}
-            <a
-              href={plugin.docsUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline underline-offset-2 hover:text-foreground"
-            >
+            <a href={plugin.docsUrl} target="_blank" rel="noopener noreferrer" className="vm-settings-link">
               {plugin.docsLabel}
             </a>
           </p>
-          {plugin.caveat ? <p className="text-subtle-foreground">{plugin.caveat}</p> : null}
+          {plugin.caveat ? <p className="vm-settings-note">{plugin.caveat}</p> : null}
         </div>
       ))}
-      <p className="text-subtle-foreground">
-        Only one connection plugin can serve a session: if two are installed, Voice Mode asks the first one
-        discovery returns and ignores the rest. Uninstall the other, or set Connection explicitly.
-      </p>
+      <p className="vm-settings-note">{MULTIPLE_PLUGINS_NOTE}</p>
     </div>
   );
 }
