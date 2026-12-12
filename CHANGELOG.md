@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.9
 
-A redesigned settings page.
+A redesigned settings page (#18).
 
 - Replace bb's flat Configuration form with three sections that share one look: **Voice & behavior**, **Connection** and **Models**. Labels are plain words, each row has one line of help, and the page follows bb's theme.
 - Show at the top of Connection what a session would use right now: the connection plugin found, your OpenAI API key, or "Not configured".
