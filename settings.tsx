@@ -1,6 +1,6 @@
 // Voice Mode's settings page: three sections bb draws below the plugin's
-// header (app.slots.settingsSection). bb renders each section's title and
-// description; everything inside the card is ours, styled by the
+// header (app.slots.settingsSection). bb renders each section's title;
+// everything inside the card is ours, styled by the
 // `.vm-settings-*` rules in app.css with bb's theme variables.
 //
 // The values live in the plugin's backend (see server.ts), so the page reads
@@ -58,9 +58,9 @@ export const CONNECTION_OPTIONS: ReadonlyArray<Option<VoiceSettings["connection"
 ];
 
 const CONNECTION_DESCRIPTIONS: Record<VoiceSettings["connection"], string> = {
-  auto: "Uses a connection plugin when one is installed, otherwise your OpenAI API key.",
-  plugin: "Uses only a connection plugin. A saved API key is never used.",
-  "openai-api-key": "Uses only your OpenAI API key and ignores connection plugins.",
+  auto: "Uses your saved OpenAI key if no plugin responds successfully.",
+  plugin: "Never uses your OpenAI key.",
+  "openai-api-key": "Ignores connection plugins.",
 };
 
 const DEFAULT_SETTINGS: VoiceSettings = {
@@ -115,9 +115,10 @@ function groupByProvider(
   return [...groups.entries()].map(([label, list]) => ({ label, models: list }));
 }
 
-function retainedLabel(model: string, loading: boolean, filtered: boolean): string {
+function retainedLabel(model: string, loading: boolean, catalog: ScopeCatalogState): string {
   if (loading) return `${model} (loading catalog...)`;
-  return filtered ? `${model} (hidden by filter)` : `${model} (not in live catalog)`;
+  if (catalog.failed) return model;
+  return catalog.latestModelsOnly ? `${model} (hidden by filter)` : `${model} (not in live catalog)`;
 }
 
 function errorText(error: unknown): string {
@@ -161,6 +162,7 @@ function Row({
   inline?: boolean;
   children: ReactNode;
 }) {
+  const controlId = labelFor ?? labelId;
   const className = [
     "vm-settings-row",
     nested && "vm-settings-row--nested",
@@ -181,7 +183,11 @@ function Row({
             {label}
           </span>
         )}
-        {description ? <p className="vm-settings-desc">{description}</p> : null}
+        {description ? (
+          <p className="vm-settings-desc" id={controlId ? `${controlId}-description` : undefined}>
+            {description}
+          </p>
+        ) : null}
         {notes}
       </div>
       <div className="vm-settings-row__control">{children}</div>
@@ -194,14 +200,12 @@ function Select<T extends string>({
   value,
   options,
   disabled,
-  describedBy,
   onChange,
 }: {
   id: string;
   value: T;
   options: ReadonlyArray<Option<T>>;
   disabled?: boolean;
-  describedBy?: string;
   onChange: (next: T) => void;
 }) {
   return (
@@ -210,7 +214,7 @@ function Select<T extends string>({
         id={id}
         value={value}
         disabled={disabled}
-        aria-describedby={describedBy}
+        aria-describedby={`${id}-description`}
         onChange={(event) => {
           const next = options.find((option) => option.value === event.target.value);
           if (next) onChange(next.value);
@@ -244,6 +248,7 @@ function Switch({
       className="vm-settings-switch"
       aria-checked={checked}
       aria-labelledby={labelledBy}
+      aria-describedby={`${labelledBy}-description`}
       disabled={disabled}
       onClick={() => onChange(!checked)}
     >
@@ -425,7 +430,7 @@ export function VoiceBehaviorSettings(_props: PluginSettingsSectionProps) {
   return (
     <Card>
       <SettingsErrors state={state} />
-      <Row label="Voice" labelFor="vm-voice" description="Spoken voice for replies.">
+      <Row label="Voice" labelFor="vm-voice" description="Reads replies aloud.">
         <Select
           id="vm-voice"
           value={values.voice}
@@ -437,7 +442,7 @@ export function VoiceBehaviorSettings(_props: PluginSettingsSectionProps) {
       <Row
         label="Sidebar widget"
         labelFor="vm-widget-style"
-        description="Pill shown when you leave the active thread. Detailed includes the thread name."
+        description="Detailed shows the thread name. Compact hides it."
       >
         <Select
           id="vm-widget-style"
@@ -450,7 +455,7 @@ export function VoiceBehaviorSettings(_props: PluginSettingsSectionProps) {
       <Row
         label="Messages to agent"
         labelFor="vm-message-text"
-        description="Forward your transcribed words as spoken, or let the voice model rewrite them."
+        description="Send the transcript or let the voice model rewrite it."
       >
         <Select
           id="vm-message-text"
@@ -464,7 +469,7 @@ export function VoiceBehaviorSettings(_props: PluginSettingsSectionProps) {
         label="Tag spoken messages"
         labelId={tagLabel}
         inline
-        description="Prefix spoken turns with [Voice Mode] so the agent knows they came from voice."
+        description="Add [Voice Mode] to the start of each spoken message."
       >
         <Switch
           checked={values.prefixMessages}
@@ -489,12 +494,12 @@ export function connectionStatus(snapshot: VoiceSettingsSnapshot): ConnectionSta
   if (connection !== "openai-api-key" && first) {
     return {
       tone: "ok",
-      label: `Connected via ${first.pluginId}`,
+      label: `Plugin detected: ${first.pluginId}`,
       detail: detectedPlugins.length > 1 ? MULTIPLE_PLUGINS_NOTE : "",
     };
   }
   if (connection !== "plugin" && hasOpenaiApiKey) {
-    return { tone: "ok", label: "Using OpenAI API key", detail: "Audio goes directly to OpenAI." };
+    return { tone: "ok", label: "OpenAI API key configured", detail: "Audio goes directly to OpenAI." };
   }
   return {
     tone: "warn",
@@ -527,7 +532,7 @@ function ApiKeyRow({ state, snapshot, nested }: { state: VoiceSettingsState; sna
         label="OpenAI API key"
         nested={nested}
         inline
-        description="This bb version keeps the key in the Configuration card above. Set or clear it there."
+        description="Set or clear the key in Configuration above."
       >
         {badge}
       </Row>
@@ -546,7 +551,11 @@ function ApiKeyRow({ state, snapshot, nested }: { state: VoiceSettingsState; sna
       labelFor="vm-openai-api-key"
       nested={nested}
       wide
-      description="Stored on the bb host and sent only to OpenAI."
+      description={
+        saved && snapshot.connection === "auto" && snapshot.detectedPlugins.length > 0
+          ? "Fallback only. Audio goes directly to OpenAI if the plugin fails."
+          : "Stored on the bb host. Sent only to OpenAI."
+      }
       notes={badge ? <p className="vm-settings-note">{badge}</p> : null}
     >
       <form
@@ -560,15 +569,16 @@ function ApiKeyRow({ state, snapshot, nested }: { state: VoiceSettingsState; sna
           id="vm-openai-api-key"
           className="vm-settings-input"
           type="password"
+          aria-describedby="vm-openai-api-key-description"
           autoComplete="off"
           spellCheck={false}
-          placeholder="sk-..."
+          placeholder={saved ? "New key" : "sk-..."}
           value={draft}
           disabled={state.saving}
           onChange={(event) => setDraft(event.target.value)}
         />
         <button type="submit" className="vm-settings-btn vm-settings-btn--primary" disabled={state.saving || !draft.trim()}>
-          Save
+          {saved ? "Replace" : "Save"}
         </button>
         {saved ? (
           <button
@@ -593,7 +603,6 @@ export function VoiceConnectionSettings(_props: PluginSettingsSectionProps) {
   const [pluginsOpen, setPluginsOpen] = useState<boolean | null>(null);
   const keyPanel = useId();
   const pluginsPanel = useId();
-  const modeHint = useId();
 
   if (!snapshot) {
     return (
@@ -608,7 +617,7 @@ export function VoiceConnectionSettings(_props: PluginSettingsSectionProps) {
   const keyMode = apiKeyDisclosure(snapshot);
   const showKeyRow = keyMode === "open" || (keyMode === "collapsed" && keyOpen === true);
   const showPlugins = snapshot.connection !== "openai-api-key";
-  const pluginsExpanded = pluginsOpen ?? snapshot.detectedPlugins.length === 0;
+  const pluginsExpanded = pluginsOpen ?? (snapshot.connection === "plugin" && snapshot.detectedPlugins.length === 0);
   const canRemove = snapshot.secretStorageMode === "file";
 
   return (
@@ -623,13 +632,12 @@ export function VoiceConnectionSettings(_props: PluginSettingsSectionProps) {
       <Row
         label="Connection mode"
         labelFor="vm-connection"
-        description={<span id={modeHint}>{CONNECTION_DESCRIPTIONS[snapshot.connection]}</span>}
+        description={CONNECTION_DESCRIPTIONS[snapshot.connection]}
       >
         <Select
           id="vm-connection"
           value={snapshot.connection}
           options={CONNECTION_OPTIONS}
-          describedBy={modeHint}
           onChange={(connection) => void state.save({ connection })}
         />
       </Row>
@@ -648,7 +656,11 @@ export function VoiceConnectionSettings(_props: PluginSettingsSectionProps) {
         </div>
       ) : null}
       {keyMode === "unused" ? (
-        <Row label="Saved OpenAI API key" description="Unused in plugin-only mode." inline>
+        <Row
+          label="Saved OpenAI API key"
+          description={canRemove ? "Unused in plugin-only mode." : "Unused in plugin-only mode. Remove it in Configuration above."}
+          inline
+        >
           {canRemove ? (
             <button
               type="button"
@@ -681,6 +693,8 @@ export function VoiceConnectionSettings(_props: PluginSettingsSectionProps) {
 interface ScopeCatalogState {
   models: VoiceModelOption[];
   latestModelsOnly: boolean;
+  /** A failed request leaves any cached options usable, but cannot prove a model is missing. */
+  failed?: boolean;
 }
 
 const EMPTY_CATALOG: ScopeCatalogState = {
@@ -691,7 +705,7 @@ const EMPTY_CATALOG: ScopeCatalogState = {
 /** Whether a saved model is in the list on screen, and how to say so when it is not. */
 function modelPresence(value: string, catalog: ScopeCatalogState, loading: boolean, hasEmptyOption: boolean) {
   const listed = (!value && hasEmptyOption) || catalog.models.some((model) => model.id === value);
-  const missing = Boolean(value) && !loading && !listed;
+  const missing = Boolean(value) && !loading && !catalog.failed && !listed;
   return {
     listed,
     /** Hidden by the provider's "Latest models only" filter: it still works. */
@@ -753,10 +767,16 @@ export function VoiceModelSelectRow({
       }
     >
       <span className="vm-settings-select">
-        <select id={id} value={value} disabled={disabled} onChange={(event) => onChange(event.target.value)}>
+        <select
+          id={id}
+          value={value}
+          disabled={disabled}
+          aria-describedby={`${id}-description`}
+          onChange={(event) => onChange(event.target.value)}
+        >
           {emptyOptionLabel ? <option value="">{emptyOptionLabel}</option> : null}
           {value && !presence.listed ? (
-            <option value={value}>{retainedLabel(value, loading, catalog.latestModelsOnly)}</option>
+            <option value={value}>{retainedLabel(value, loading, catalog)}</option>
           ) : null}
           {groups.length === 1
             ? groups[0]!.models.map((model) => (
@@ -830,13 +850,13 @@ export function VoiceModeModelSettings(_props: PluginSettingsSectionProps) {
         if (rt.status === "fulfilled") {
           setRealtimeCatalog({ models: rt.value.models, latestModelsOnly: Boolean(rt.value.latestModelsOnly) });
         } else {
-          setRealtimeCatalog((prev) => ({ ...prev, latestModelsOnly: false }));
+          setRealtimeCatalog((prev) => ({ ...prev, failed: true }));
           errors.push(errorText(rt.reason));
         }
         if (stt.status === "fulfilled") {
           setTranscribeCatalog({ models: stt.value.models, latestModelsOnly: Boolean(stt.value.latestModelsOnly) });
         } else {
-          setTranscribeCatalog((prev) => ({ ...prev, latestModelsOnly: false }));
+          setTranscribeCatalog((prev) => ({ ...prev, failed: true }));
           errors.push(errorText(stt.reason));
         }
         if (delegation.status === "fulfilled") {
@@ -845,7 +865,7 @@ export function VoiceModeModelSettings(_props: PluginSettingsSectionProps) {
             latestModelsOnly: Boolean(delegation.value.latestModelsOnly),
           });
         } else {
-          setDelegationCatalog((prev) => ({ ...prev, latestModelsOnly: false }));
+          setDelegationCatalog((prev) => ({ ...prev, failed: true }));
           errors.push(errorText(delegation.reason));
         }
         if (errors.length) {
@@ -916,8 +936,9 @@ export function VoiceModeModelSettings(_props: PluginSettingsSectionProps) {
     current.delegationModel ? `Delegation: ${current.delegationModel}` : null,
   ].filter((entry): entry is string => entry !== null);
   const advancedNeedsAttention =
-    modelPresence(current.transcribeModel, transcribeCatalog, loading, false).unavailable ||
-    modelPresence(current.delegationModel, delegationCatalog, loading, true).unavailable;
+    selection !== null &&
+    (modelPresence(current.transcribeModel, transcribeCatalog, loading, false).unavailable ||
+      modelPresence(current.delegationModel, delegationCatalog, loading, true).unavailable);
   const advancedCalledFor = overrides.length > 0 || advancedNeedsAttention;
   // A reason to open that appears later opens it again, even after a click closed it.
   useEffect(() => {
@@ -929,7 +950,11 @@ export function VoiceModeModelSettings(_props: PluginSettingsSectionProps) {
     <Card>
       <div className="vm-settings-toolbar">
         <p className="vm-settings-toolbar__caption">
-          {loading ? "Loading live models..." : "Live models from your connection."}
+          {loading
+            ? "Loading live models..."
+            : catalogError
+              ? "Could not load all model lists."
+              : "Live models from your connection."}
         </p>
         <button type="button" className="vm-settings-btn" disabled={loading} onClick={() => reload(true)}>
           Refresh
@@ -968,7 +993,7 @@ export function VoiceModeModelSettings(_props: PluginSettingsSectionProps) {
           <VoiceModelSelectRow
             id="vm-transcribe-model"
             label="Input transcription model"
-            description="Transcribes your speech in gpt-realtime sessions."
+            description="Converts speech to text in GPT-Realtime sessions."
             hint={/^gpt-live/i.test(current.realtimeModel) ? "Ignored by GPT-Live models." : undefined}
             value={current.transcribeModel}
             catalog={transcribeCatalog}
@@ -980,7 +1005,7 @@ export function VoiceModeModelSettings(_props: PluginSettingsSectionProps) {
           <VoiceModelSelectRow
             id="vm-delegation-model"
             label="Delegation backend model"
-            description="Responses model that GPT-Live uses to call the agent tools."
+            description="Calls agent tools for GPT-Live."
             hint={/^gpt-realtime/i.test(current.realtimeModel) ? "Only used by GPT-Live models." : undefined}
             value={current.delegationModel}
             catalog={delegationCatalog}

@@ -154,6 +154,21 @@ describe("startup migration on a host with a plugin directory", () => {
     expect(readFileSync(keyFile(), "utf8")).toBe(SECRET);
   });
 
+  it("keeps edits to migrated settings, models and the replacement key across reload", async () => {
+    const { harness } = await modernHost(LEGACY);
+    const settings = { ...DEFAULTS, voice: "sage" };
+    const models = { realtimeModel: "gpt-live-1", transcribeModel: "gpt-4o-transcribe", delegationModel: "gpt-5-mini" };
+    await harness.callRpc("settings.set", settings);
+    await harness.callRpc("modelSettings.set", models);
+    await harness.callRpc("apiKey.set", { apiKey: "sk-replaced" });
+    const next = await harness.lifecycle.reload(modernPlugin);
+    expect(await next.harness.callRpc("settings.get", null)).toMatchObject({ ...settings, hasOpenaiApiKey: true });
+    expect(await next.harness.callRpc("modelSettings.get", null)).toEqual(models);
+    expect(readFileSync(keyFile(), "utf8")).toBe("sk-replaced");
+    expect(statSync(keyFile()).mode & 0o777).toBe(0o600);
+    expect(await kvDump(next.bb)).not.toContain("sk-");
+  });
+
   it("follows the old form while it is still on screen, during the load that migrates", async () => {
     const { harness } = await modernHost();
     await harness.setSettings({ voice: "sage", connection: "plugin" });

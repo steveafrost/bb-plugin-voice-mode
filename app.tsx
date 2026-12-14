@@ -822,23 +822,20 @@ export default definePluginApp((app) => {
 
   // The whole settings page, in the order bb draws it.
   app.slots.settingsSection({
-    id: "voice-behavior",
-    title: "Voice & behavior",
-    description: "How Voice Mode sounds, looks, and talks to your agent.",
-    component: VoiceBehaviorSettings,
+    id: "voice-connection",
+    title: "Connection",
+    component: VoiceConnectionSettings,
   });
 
   app.slots.settingsSection({
-    id: "voice-connection",
-    title: "Connection",
-    description: "Where Voice Mode opens its realtime audio session.",
-    component: VoiceConnectionSettings,
+    id: "voice-behavior",
+    title: "Voice & behavior",
+    component: VoiceBehaviorSettings,
   });
 
   app.slots.settingsSection({
     id: "voice-models",
     title: "Models",
-    description: "Realtime voice, transcription, and delegation models.",
     component: VoiceModeModelSettings,
   });
 

@@ -66,13 +66,12 @@ now: the connection plugin it found, your OpenAI API key, or "Not configured".
 
 **Settings → Plugins → Voice Mode** has three sections:
 
+- **Connection** — save an OpenAI key or open **Browse connection plugins**
+  for install commands. Plugin-only mode never uses a saved key, but you can
+  still remove it. Key-only mode hides the plugin list.
 - **Voice & behavior** — the spoken voice, the sidebar widget's style, whether
   the agent gets your words verbatim or rewritten, and whether spoken messages
   are tagged `[Voice Mode]`.
-- **Connection** — the connection mode, the OpenAI API key, and the known
-  connection plugins with their install commands. It shows only what the
-  chosen mode uses: plugin-only mode hides the key, key-only mode hides the
-  plugins.
 - **Models** — the realtime voice model, and under **Advanced model
   overrides** the input transcription model and the GPT-Live delegation
   model.

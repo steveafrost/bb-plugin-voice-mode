@@ -117,10 +117,10 @@ describe("Voice & behavior", () => {
       "Shimmer",
       "Verse",
     ]);
-    expect(text()).toContain("Spoken voice for replies.");
-    expect(text()).toContain("Pill shown when you leave the active thread. Detailed includes the thread name.");
-    expect(text()).toContain("Forward your transcribed words as spoken, or let the voice model rewrite them.");
-    expect(text()).toContain("Prefix spoken turns with [Voice Mode] so the agent knows they came from voice.");
+    expect(text()).toContain("Reads replies aloud.");
+    expect(text()).toContain("Detailed shows the thread name. Compact hides it.");
+    expect(text()).toContain("Send the transcript or let the voice model rewrite it.");
+    expect(text()).toContain("Add [Voice Mode] to the start of each spoken message.");
     // No rule in brackets on any label or option.
     expect(text()).not.toMatch(/\((default|empty)/i);
   });
@@ -153,6 +153,10 @@ describe("Voice & behavior", () => {
     const labelledBy = toggle().getAttribute("aria-labelledby")!;
     expect(document.getElementById(labelledBy)!.textContent).toBe("Tag spoken messages");
     expect(toggle().type).toBe("button");
+    for (const control of [...Array.from(container.querySelectorAll("select")), toggle()]) {
+      const description = document.getElementById(control.getAttribute("aria-describedby")!);
+      expect(description).toBe(control.closest(".vm-settings-row")!.querySelector(".vm-settings-desc"));
+    }
     await click(toggle());
     expect(callsTo("settings.set").map((call) => call.input)).toEqual([{ prefixMessages: true }]);
     expect(toggle().getAttribute("aria-checked")).toBe("true");
@@ -203,33 +207,33 @@ describe("Connection", () => {
 
   describe("status", () => {
     it.each([
-      ["a plugin in automatic mode", snapshot({ detectedPlugins: PROXY }), "ok", "Connected via proxy-ai", ""],
+      ["a plugin in automatic mode", snapshot({ detectedPlugins: PROXY }), "ok", "Plugin detected: proxy-ai", ""],
       [
         "a plugin, even with a key saved",
         snapshot({ detectedPlugins: PROXY, hasOpenaiApiKey: true }),
         "ok",
-        "Connected via proxy-ai",
+        "Plugin detected: proxy-ai",
         "",
       ],
       [
         "the first of several plugins",
         snapshot({ connection: "plugin", detectedPlugins: [...PROXY, { pluginId: "realtime-gateway" }] }),
         "ok",
-        "Connected via proxy-ai",
+        "Plugin detected: proxy-ai",
         MULTIPLE_PLUGINS_NOTE,
       ],
       [
         "the key as the automatic fallback",
         snapshot({ hasOpenaiApiKey: true }),
         "ok",
-        "Using OpenAI API key",
+        "OpenAI API key configured",
         "Audio goes directly to OpenAI.",
       ],
       [
         "the key when plugins are ignored",
         snapshot({ connection: "openai-api-key", hasOpenaiApiKey: true, detectedPlugins: PROXY }),
         "ok",
-        "Using OpenAI API key",
+        "OpenAI API key configured",
         "Audio goes directly to OpenAI.",
       ],
       [
@@ -271,16 +275,16 @@ describe("Connection", () => {
         ["openai-api-key", "OpenAI API key"],
       ]);
       const hint = document.getElementById(select("vm-connection").getAttribute("aria-describedby")!)!;
-      expect(hint.textContent).toBe("Uses a connection plugin when one is installed, otherwise your OpenAI API key.");
+      expect(hint.textContent).toBe("Uses your saved OpenAI key if no plugin responds successfully.");
 
       await choose("vm-connection", "plugin");
       expect(callsTo("settings.set").map((call) => call.input)).toEqual([{ connection: "plugin" }]);
-      expect(hint.textContent).toBe("Uses only a connection plugin. A saved API key is never used.");
+      expect(hint.textContent).toBe("Never uses your OpenAI key.");
 
       await answer("settings.set", 0, snapshot({ connection: "plugin", detectedPlugins: PROXY }));
       await choose("vm-connection", "openai-api-key");
       expect(document.getElementById(select("vm-connection").getAttribute("aria-describedby")!)!.textContent).toBe(
-        "Uses only your OpenAI API key and ignores connection plugins.",
+        "Ignores connection plugins.",
       );
     });
   });
@@ -319,30 +323,35 @@ describe("Connection", () => {
       expect(pluginList()).toBeNull();
     });
 
-    it("shows the key in full once one is saved, with no row to open", async () => {
+    it("identifies a saved fallback and offers to replace it without revealing it", async () => {
       const withKey = snapshot({ detectedPlugins: PROXY, hasOpenaiApiKey: true });
       expect(apiKeyDisclosure(withKey)).toBe("open");
       await mount(withKey);
       expect(disclosure("Add fallback OpenAI API key")).toBeUndefined();
-      expect(keyInput()).not.toBeNull();
+      expect(keyInput()!.value).toBe("");
+      expect(keyInput()!.placeholder).toBe("New key");
+      expect(button("Replace")!.disabled).toBe(true);
+      expect(text()).toContain("Fallback only.");
       expect(text()).toContain("Saved on host");
     });
   });
 
   describe("automatic, with no connection plugin", () => {
-    it("shows the API key and the plugin list up front", async () => {
+    it("offers both setup paths without expanding install instructions", async () => {
       expect(apiKeyDisclosure(snapshot())).toBe("open");
       await mount(snapshot());
       expect(disclosure("Add fallback OpenAI API key")).toBeUndefined();
       expect(keyInput()).not.toBeNull();
-      expect(disclosure("Browse connection plugins")!.getAttribute("aria-expanded")).toBe("true");
-      expect(pluginList()).not.toBeNull();
+      expect(disclosure("Browse connection plugins")!.getAttribute("aria-expanded")).toBe("false");
+      expect(pluginList()).toBeNull();
       expect(text()).not.toContain("Saved on host");
       expect(button("Remove")).toBeUndefined();
     });
 
-    it("can fold the plugin list away", async () => {
+    it("can open and fold the plugin list", async () => {
       await mount(snapshot());
+      await click(disclosure("Browse connection plugins")!);
+      expect(pluginList()).not.toBeNull();
       await click(disclosure("Browse connection plugins")!);
       expect(pluginList()).toBeNull();
     });
@@ -411,7 +420,7 @@ describe("Connection", () => {
       expect(keyInput()!.value).toBe("");
       expect(text()).toContain("Saved on host");
       expect(button("Remove")).toBeDefined();
-      expect(status().textContent).toContain("Using OpenAI API key");
+      expect(status().textContent).toContain("OpenAI API key configured");
       // The key was sent once and is nowhere on the page.
       expect(container.innerHTML).not.toContain("sk-typed-key");
     });
@@ -449,7 +458,7 @@ describe("Connection", () => {
     it("points at bb's own field on a host that keeps the key there", async () => {
       await mount(snapshot({ connection: "openai-api-key", hasOpenaiApiKey: true, secretStorageMode: "legacy-settings" }));
       expect(labels()).toEqual(["Connection mode", "OpenAI API key"]);
-      expect(text()).toContain("This bb version keeps the key in the Configuration card above. Set or clear it there.");
+      expect(text()).toContain("Set or clear the key in Configuration above.");
       expect(text()).toContain("Saved on host");
       expect(keyInput()).toBeNull();
       expect(button("Save")).toBeUndefined();
@@ -480,7 +489,7 @@ describe("Connection", () => {
       expect(status().textContent).toContain("Not configured");
       await signal("voice-mode:settings");
       await answer("settings.get", 1, snapshot({ detectedPlugins: PROXY }));
-      expect(status().textContent).toContain("Connected via proxy-ai");
+      expect(status().textContent).toContain("Plugin detected: proxy-ai");
       expect(pluginList()).toBeNull();
       expect(keyInput()).toBeNull();
     });
@@ -489,6 +498,7 @@ describe("Connection", () => {
   describe("the plugin list", () => {
     const open = async () => {
       await mount(snapshot());
+      await click(disclosure("Browse connection plugins")!);
       return Array.from(container.querySelectorAll<HTMLElement>(".vm-settings-plugin"));
     };
 
@@ -508,7 +518,7 @@ describe("Connection", () => {
         if (plugin.caveat) expect(item.textContent).toContain(plugin.caveat);
         if (plugin.commandsNote) expect(item.textContent).toContain(plugin.commandsNote);
       });
-      expect(pluginList()!.lastElementChild!.textContent).toBe(MULTIPLE_PLUGINS_NOTE);
+      expect(text()).not.toContain(MULTIPLE_PLUGINS_NOTE);
     });
 
     it("copies a command and says so for a moment", async () => {

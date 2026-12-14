@@ -128,6 +128,10 @@ describe("model lists follow the connection settings", () => {
     await failLoad(0, "No connection plugin installed.");
     expect(errors()).toEqual(["No connection plugin installed."]);
     expect(realtimeOptions()).toEqual([""]);
+    expect(advancedOpen()).toBe(false);
+    expect(caption()).toBe("Could not load all model lists.");
+    await act(async () => advanced().click());
+    expect(container.textContent).not.toMatch(/not in (the )?live catalog/);
 
     await connectionChanged();
     expect(errors()).toEqual([]);
@@ -139,6 +143,26 @@ describe("model lists follow the connection settings", () => {
     expect(caption()).toBe("Live models from your connection.");
     expect(refreshButton().textContent).toBe("Refresh");
     expect(refreshButton().disabled).toBe(false);
+  });
+
+  it("checks only the lists that loaded, then validates the saved model on retry", async () => {
+    await render();
+    await answerSelection(0, { ...SELECTION, realtimeModel: "saved-voice" });
+    await act(async () => {
+      const [voice, transcription, delegation] = load(0);
+      voice!.resolve(catalog());
+      transcription!.reject(new Error("Timeout"));
+      delegation!.resolve(catalog());
+    });
+    expect(notes()).toHaveLength(1);
+    expect(notes()[0]).toContain("saved-voice");
+    expect(advancedOpen()).toBe(false);
+    await clickRefresh();
+    await act(async () => {
+      for (const call of load(1)) call.resolve(catalog("saved-voice"));
+    });
+    expect(advancedOpen()).toBe(true);
+    expect(notes()[0]).toContain(SELECTION.transcribeModel);
   });
 
   it("drops an older load that answers after a newer one", async () => {

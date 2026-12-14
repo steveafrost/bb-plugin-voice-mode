@@ -79,7 +79,7 @@
 }
 
 /* ---------------------------------------------------------------------------
-   Settings page. bb draws each section's title and description; the card and
+   Settings page. bb draws each section's title; the card and
    everything in it is ours, built on bb's theme variables so it follows the
    theme. One card, hairlines between rows, label and description on the left,
    the control on the right. The sections share these rules. */
@@ -93,9 +93,10 @@
 
 .vm-settings-card {
   overflow: hidden;
-  border: 1px solid var(--border-seam, var(--border));
+  border: 1px solid var(--border);
   border-radius: var(--radius-lg, 10px);
-  background: var(--surface-recessed, transparent);
+  background: var(--card, var(--surface-recessed));
+  overflow-wrap: anywhere;
 }
 
 .vm-settings-card > * + *,
@@ -136,7 +137,7 @@
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  width: 260px;
+  width: 280px;
   max-width: 100%;
 }
 
@@ -170,7 +171,7 @@
 }
 
 .vm-settings-note--error {
-  color: var(--destructive);
+  color: var(--destructive-text, var(--destructive));
 }
 
 /* Controls */
@@ -240,14 +241,13 @@
 .vm-settings-btn:focus-visible,
 .vm-settings-switch:focus-visible,
 .vm-settings-link:focus-visible {
-  border-color: var(--ring);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ring) 35%, transparent);
-  outline: none;
+  outline: 2px solid var(--ring, var(--primary));
+  outline-offset: 2px;
 }
 
 .vm-settings-disclosure:focus-visible {
-  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--ring) 55%, transparent);
-  outline: none;
+  outline: 2px solid var(--ring, var(--primary));
+  outline-offset: -3px;
 }
 
 .vm-settings-select select:disabled,
@@ -450,7 +450,7 @@
 
 .vm-settings-message--error {
   background: color-mix(in srgb, var(--destructive) 7%, transparent);
-  color: var(--destructive);
+  color: var(--destructive-text, var(--destructive));
 }
 
 /* Disclosure rows */
@@ -490,7 +490,7 @@
 }
 
 .vm-settings-disclosure__label {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   font-weight: 500;
 }
 
@@ -546,7 +546,7 @@
   padding: 3px 3px 3px 10px;
   border: 1px solid var(--border-seam, var(--border));
   border-radius: var(--radius-md, 6px);
-  background: var(--background);
+  background: var(--surface-recessed, var(--background));
 }
 
 .vm-settings-command__text {
@@ -579,8 +579,13 @@
     padding-left: 14px;
   }
 
+  .vm-settings-disclosure {
+    flex-wrap: wrap;
+  }
+
   .vm-settings-disclosure__summary {
-    display: none;
+    flex: 1 1 140px;
+    white-space: normal;
   }
 }
 
