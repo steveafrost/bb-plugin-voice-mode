@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.10
+
+A second polish pass on the settings page (#19).
+
+- Put **Connection** first so setup status and next steps are immediately visible, and report detected plugins honestly (`Plugin detected: <name>`) instead of implying a tested live connection.
+- Match bb's native Configuration card background and border tokens across all three sections, drop redundant section subtitles, and shorten the everyday control descriptions.
+- Keep the connection-plugin install guide collapsed by default in Automatic mode (still expanded in Plugin-only mode), distinguish saving vs replacing an existing OpenAI API key, and state Automatic fallback behavior plainly.
+- Stop showing a misleading missing-model warning or auto-expanding **Advanced model overrides** when a model catalog request fails.
+- Add 2 px keyboard focus outlines, associate descriptions with controls, and keep collapsed override summaries visible at narrow widths.
+
 ## 0.3.9
 
 A redesigned settings page (#18).
