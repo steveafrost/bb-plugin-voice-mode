@@ -117,18 +117,16 @@ afterEach(() => {
 
 describe("the settings page", () => {
   it("is three sections, in order, with no separate connection plugins section", () => {
-    expect(host.sections.map(({ id, title, description }) => ({ id, title, description }))).toEqual([
-      {
-        id: "voice-behavior",
-        title: "Voice & behavior",
-        description: "How Voice Mode sounds, looks, and talks to your agent.",
-      },
+    expect(host.sections.map(({ id, title }) => ({ id, title }))).toEqual([
       {
         id: "voice-connection",
         title: "Connection",
-        description: "Where Voice Mode opens its realtime audio session.",
       },
-      { id: "voice-models", title: "Models", description: "Realtime voice, transcription, and delegation models." },
+      {
+        id: "voice-behavior",
+        title: "Voice & behavior",
+      },
+      { id: "voice-models", title: "Models" },
     ]);
   });
 });

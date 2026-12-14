@@ -20,12 +20,12 @@ export const PLUGINS: readonly ConnectionPlugin[] = [
   {
     name: "Realtime Gateway",
     summary:
-      "Runs sessions through a Vercel AI Gateway key, so voice bills to one gateway account and the bb host never needs an OpenAI key.",
+      "Bills voice sessions to Vercel AI Gateway. No OpenAI key needed.",
     commands: [
       "bb plugin install 'git:github.com/steveafrost/bb-plugin-realtime-gateway@v0.1.1'",
       "bb realtime-gateway test",
     ],
-    commandsNote: "The test command mints a secret and opens one real session, which checks the handshake.",
+    commandsNote: "The test opens a real session to check the connection.",
     docsUrl: "https://github.com/steveafrost/bb-plugin-realtime-gateway",
     docsLabel: "github.com/steveafrost/bb-plugin-realtime-gateway",
   },
@@ -33,20 +33,20 @@ export const PLUGINS: readonly ConnectionPlugin[] = [
     name: "ChatGPT Realtime Connection",
     note: "codex-realtime, by gpambrozio",
     summary:
-      "Hands Voice Mode the ChatGPT token that codex login already stores on disk. This is the subscription path.",
+      "Uses your ChatGPT subscription through the token saved by codex login.",
     commands: [
       "bb plugin install 'git:github.com/gpambrozio/bb-plugins@codex-realtime/v0.1.0' --plugin codex-realtime",
     ],
     docsUrl: "https://github.com/gpambrozio/bb-plugins/tree/main/codex-realtime",
     docsLabel: "github.com/gpambrozio/bb-plugins/tree/main/codex-realtime",
     caveat:
-      "A community plugin, not maintained here. Sending that token to the Realtime API is undocumented by OpenAI, so it can stop working without notice.",
+      "Community plugin. OpenAI doesn’t document this use of the token, so it may stop working.",
   },
 ];
 
 /** What the settings page says when more than one connection plugin could answer. */
 export const MULTIPLE_PLUGINS_NOTE =
-  "Only one connection plugin serves a session. If several are installed, Voice Mode uses the first one discovered.";
+  "The first plugin detected handles the session.";
 
 const COPIED_MS = 1500;
 
@@ -113,7 +113,6 @@ export function ConnectionPluginList({ id }: { id?: string }) {
           {plugin.caveat ? <p className="vm-settings-note">{plugin.caveat}</p> : null}
         </div>
       ))}
-      <p className="vm-settings-note">{MULTIPLE_PLUGINS_NOTE}</p>
     </div>
   );
 }
