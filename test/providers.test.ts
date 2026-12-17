@@ -377,8 +377,12 @@ describe("Gemini Live", () => {
       realtimeInputConfig: { automaticActivityDetection: { disabled: false }, activityHandling: "START_OF_ACTIVITY_INTERRUPTS" },
       tools: [{ functionDeclarations: expect.any(Array) }],
     });
-    expect(setup.tools[0].functionDeclarations.map((t: { name: string }) => t.name)).toEqual(["send_to_agent", "stop_agent", "get_agent_status"]);
-    for (const declaration of setup.tools[0].functionDeclarations.slice(1)) {
+    expect(setup.tools[0].functionDeclarations.map((t: { name: string }) => t.name)).toEqual(["send_to_agent", "stop_agent", "get_agent_status", "confirm_agent_request"]);
+    expect(setup.tools[0].functionDeclarations[3].parameters).toEqual({
+      type: "OBJECT", properties: { requestId: { type: "STRING" } }, required: ["requestId"],
+    });
+    expect(setup.systemInstruction.parts[0].text).toContain("confirm_agent_request");
+    for (const declaration of setup.tools[0].functionDeclarations.slice(1, 3)) {
       expect(declaration).not.toHaveProperty("parameters");
     }
     expect(setup.tools[0].functionDeclarations[0].parameters).toMatchObject({
@@ -402,7 +406,7 @@ describe("Gemini Live", () => {
     const { socket, harness } = await session();
     socket.call("1", "send_to_agent", { text: "ignored" });
     socket.content({ inputTranscription: { text: "run" } });
-    socket.content({ inputTranscription: { text: " tests" } });
+    socket.content({ inputTranscription: { text: " tests", finished: true } });
     await tick(301);
     expect(harness.sdk.callsTo("threads.send")[0]![0]).toMatchObject({ input: [{ text: "run tests" }] });
     expect(socket.result()).toMatchObject({ id: "1", name: "send_to_agent", response: { result: expect.stringMatching(/^Sent/) } });

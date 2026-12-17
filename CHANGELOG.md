@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1
+
+- Gemini Live asks you to confirm a request if the transcript has no final marker. If more words arrive after the readback, it asks again with the updated request.
+- When you interrupt Gemini, the end of its previous reply no longer clears your new request.
+
 ## 0.4.0
 
 Voice Mode now supports Gemini Live alongside OpenAI Realtime and GPT-Live.

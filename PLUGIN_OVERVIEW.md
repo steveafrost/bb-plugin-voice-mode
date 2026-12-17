@@ -7,6 +7,10 @@ Talk to a thread's agent hands-free, the way ChatGPT and Codex voice work.
 - **The agent does the work.** The voice model forwards requests to the thread's agent and answers "is it done?". It stops the agent when you say stop and reports the result when the turn ends. It also tells you when the agent waits on you in bb.
 - **A live pill** in place of the mic shows status, mute, end, and a waveform that follows your voice and the reply. If you navigate away, it continues in a sidebar pill (with the thread's name, or a compact one-liner) and links back to the thread.
 
+## New in 0.4.1
+
+If Gemini does not mark your transcript as final, check the readback and say **yes** to confirm. If more words arrive after Gemini writes the request, Voice Mode uses your transcribed words instead. If the readback changes, confirm the new version. You can interrupt a reply without losing your next request.
+
 ## New in 0.4.0
 
 Choose Gemini Live or OpenAI through an installed connector or a direct key. **Models** never uses a fallback key to fill a missing list. The pill shows failed sends and tells you when to answer in bb. If the connection drops, check the thread before you repeat a request.

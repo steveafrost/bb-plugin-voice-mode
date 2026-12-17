@@ -104,6 +104,7 @@ const LIVE_CLOSE_WAIT_MS = 1500;
 export const VOICE_PREFIX = "[Voice Mode] ";
 /** Most recent utterances one send can forward (a request plus its clarifications). */
 const MAX_UTTERANCES = 5;
+const utteranceCount = (value: unknown) => Math.min(MAX_UTTERANCES, Math.max(1, Math.floor(Number(value) || 1)));
 /** How long a send waits for the user's words to finish transcribing. */
 const TRANSCRIPT_WAIT_MS = 10_000;
 /** Transcript timestamps can trail the delegation's offset slightly. */
@@ -1052,7 +1053,7 @@ export default async function plugin(bb: BbPluginApi) {
             if (!text) return "Not sent: nothing the user said is waiting to be sent.";
             if (cutoff === undefined || !liveTracker.hasSpeechAfter(cutoff)) sendsAllowed -= 1;
           } else {
-            const count = Math.min(MAX_UTTERANCES, Math.max(1, Math.floor(Number(args.utterances) || 1)));
+            const count = utteranceCount(args.utterances);
             const picked = utterances.slice(-count);
             if (!picked.length) return "Not sent: nothing the user said is waiting to be sent.";
             sendsAllowed -= 1;
@@ -1073,6 +1074,9 @@ export default async function plugin(bb: BbPluginApi) {
             if (!text) return "Not sent: the user's words couldn't be transcribed. Ask them to say it again.";
           }
           let previous: { awaiting: boolean; settled: number; events: number } | undefined;
+          if (gemini && text.length > MAX_INSTRUCTION_CHARS) {
+            return "Not sent: the instruction is too long. Ask the user to split it into shorter requests.";
+          }
           try {
             const { prefixMessages } = await loadSettings();
             if (closed || !valid()) return "Session closed.";
@@ -1467,6 +1471,14 @@ export default async function plugin(bb: BbPluginApi) {
     function startGemini() {
       return new GeminiSession({
         send: toUpstream, browser: toBrowser,
+        rewritten: messageText === "rewritten",
+        takeContext(count) {
+          // Freeze the same prior utterances as runTool, without making a
+          // declined proposal available to a later multi-utterance send.
+          const prior = utterances.splice(0);
+          return prior.slice(Math.max(0, prior.length + 1 - utteranceCount(count)))
+            .map((u) => u.text).filter(Boolean).join("\n");
+        },
         active(value) {
           lastActivity = Date.now();
           responseActive = value;
