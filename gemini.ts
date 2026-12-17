@@ -16,17 +16,20 @@ export function geminiSetup(
 ) {
   // Google's Schema uses protobuf enum names. Don't forward OpenAI's
   // function discriminator or its lowercase JSON Schema types.
-  const functionDeclarations = tools.map(({ name, description, parameters }) => ({
-    name,
-    description,
-    parameters: {
-      ...parameters,
-      type: "OBJECT",
-      properties: Object.fromEntries(Object.entries(parameters.properties).map(([key, property]) =>
-        [key, { ...property, type: property.type.toUpperCase() }],
-      )),
-    },
-  }));
+  const functionDeclarations = tools.map(({ name, description, parameters }) => {
+    const entries = Object.entries(parameters.properties);
+    if (!entries.length) return { name, description };
+    return {
+      name, description,
+      parameters: {
+        ...parameters,
+        type: "OBJECT",
+        properties: Object.fromEntries(entries.map(([key, property]) =>
+          [key, { ...property, type: property.type.toUpperCase() }],
+        )),
+      },
+    };
+  });
   return {
     setup: {
       model: model.includes("/") ? model : `models/${model}`,
@@ -58,10 +61,10 @@ const Event = z.object({
     inputTranscription: transcript.optional(), outputTranscription: transcript.optional(),
     modelTurn: z.object({ parts: z.array(z.object({
       inlineData: z.object({ mimeType: z.string(), data: z.string() }).optional(),
-    })) }).optional(),
+    })).default([]) }).optional(),
   }).optional(),
-  toolCall: z.object({ functionCalls: z.array(Call) }).optional(),
-  toolCallCancellation: z.object({ ids: z.array(z.string()) }).optional(),
+  toolCall: z.object({ functionCalls: z.array(Call).default([]) }).optional(),
+  toolCallCancellation: z.object({ ids: z.array(z.string()).default([]) }).optional(),
 });
 
 type Bridge = {
@@ -79,6 +82,11 @@ export class GeminiSession {
   private turn = 0;
   private input = "";
   private caption = "";
+  // ASR can start the next request before the interruption marker arrives.
+  private outputStart: number | undefined;
+  private turnCalls = new Set<string>();
+  private inFlight = new Set<string>();
+  private waitingToIdle = false;
   private finished = false;
   private consumed = false;
   private closed = false;
@@ -97,6 +105,8 @@ export class GeminiSession {
 
   private reset() {
     this.turn++;
+    this.outputStart = undefined;
+    this.turnCalls.clear();
     this.input = this.caption = "";
     this.finished = this.consumed = false;
     this.deadline = 0;
@@ -109,16 +119,31 @@ export class GeminiSession {
     for (const id of toolCallCancellation?.ids ?? []) {
       this.cancelled.add(id);
       this.pending.delete(id);
+      this.turnCalls.delete(id);
+      this.inFlight.delete(id);
+    }
+    if (toolCallCancellation?.ids.length && !this.turnCalls.size && this.outputStart === undefined &&
+        (this.waitingToIdle || this.deadline)) {
+      this.reset();
+      this.finishResponse();
     }
     if (content?.interrupted) {
+      const next = this.input.slice(this.outputStart ?? (this.consumed ? this.input.length : 0));
+      const finished = this.finished;
+      if (this.pending.size) void this.flush(false);
       this.reset();
+      this.input = next;
+      this.finished = Boolean(next) && finished;
       this.bridge.browser({ type: "INTERRUPTION" });
-      this.bridge.active(false);
+      this.waitingToIdle = false;
+      this.bridge.active(Boolean(next));
     }
     const input = content?.inputTranscription;
     if (input) {
       if (input.text) {
         this.input += input.text;
+        this.finished = false;
+        this.waitingToIdle = false;
         this.bridge.active(true);
         this.bridge.browser({ type: "TRANSCRIPT", role: "user", text: this.input });
       }
@@ -126,19 +151,26 @@ export class GeminiSession {
     }
     if (!content?.interrupted) {
       if (content?.outputTranscription?.text) {
+        this.waitingToIdle = false;
+        this.outputStart ??= this.input.length;
         this.caption += content.outputTranscription.text;
         this.bridge.browser({ type: "TRANSCRIPT", role: "assistant", text: this.caption });
       }
       for (const { inlineData } of content?.modelTurn?.parts ?? []) {
         if (!inlineData?.mimeType.startsWith("audio/pcm")) continue;
+        this.waitingToIdle = false;
+        this.outputStart ??= this.input.length;
         this.bridge.active(true);
         this.bridge.browser({ type: "AUDIO", base64Data: inlineData.data });
       }
     }
     for (const call of toolCall?.functionCalls ?? []) {
-      if (!this.cancelled.has(call.id)) this.pending.set(call.id, call);
+      if (this.cancelled.has(call.id) || this.turnCalls.has(call.id)) continue;
+      this.turnCalls.add(call.id);
+      this.pending.set(call.id, call);
     }
     if (this.pending.size && (toolCall || input)) {
+      this.waitingToIdle = false;
       this.bridge.active(true);
       clearTimeout(this.timer);
       this.deadline ||= Date.now() + 1500;
@@ -146,33 +178,42 @@ export class GeminiSession {
       else this.timer = setTimeout(() => void this.flush(), Math.min(this.input ? 300 : 1500, this.deadline - Date.now()));
     }
     if (content?.turnComplete) {
-      if (this.input.trim() && !this.consumed) this.bridge.speech(`gemini-${this.turn}`, this.input);
+      if (this.pending.size) void this.flush();
+      else if (this.input.trim() && !this.consumed) this.bridge.speech(`gemini-${this.turn}`, this.input);
       this.reset();
-      this.bridge.active(false);
+      this.finishResponse();
     }
   }
 
-  private async flush() {
-    const turn = this.turn;
+  private finishResponse() {
+    // A thread can settle inside bridge.tool(). Let Gemini receive its
+    // answer before flushing queued readbacks for that same action.
+    this.waitingToIdle = this.inFlight.size > 0;
+    if (!this.waitingToIdle) this.bridge.active(false);
+  }
+
+  private async flush(authorize = true) {
     const calls = [...this.pending.values()];
     this.pending.clear();
-    const allowed = !this.consumed && Boolean(this.input.trim());
-    this.consumed = true;
-    if (allowed) this.bridge.speech(`gemini-${turn}`, this.input);
-    const responses = [];
-    for (const { id, name, args } of calls) {
-      const valid = () => !this.closed && this.turn === turn && !this.cancelled.has(id);
-      if (!valid()) continue;
+    const allowed = authorize && !this.consumed && Boolean(this.input.trim());
+    if (allowed) this.bridge.speech(`gemini-${this.turn}`, this.input);
+    // Reserve the action synchronously, even for a batch. A turn boundary
+    // ends speech collection, not the lifetime of an accepted call.
+    const responses = await Promise.all(calls.map(async ({ id, name, args }) => {
+      const valid = () => !this.closed && !this.cancelled.has(id);
       let result = "Not allowed: wait for the user to speak.";
-      if (allowed) {
+      if (allowed && !this.consumed && valid()) {
+        if (name === "send_to_agent" || name === "stop_agent") this.consumed = true;
+        this.inFlight.add(id);
         try { result = await this.bridge.tool(name, args ?? {}, valid); }
         catch { result = "The agent tool failed."; }
+
       }
-      if (valid()) responses.push({ id, name, response: { result } });
-    }
+      return { id, name, response: { result } };
+    }));
     const functionResponses = responses.filter(({ id }) => !this.cancelled.has(id));
-    if (!this.closed && turn === this.turn && functionResponses.length) {
-      this.bridge.send({ toolResponse: { functionResponses } });
-    }
+    for (const call of calls) this.inFlight.delete(call.id);
+    if (!this.closed && functionResponses.length) this.bridge.send({ toolResponse: { functionResponses } });
+    if (!this.closed && this.waitingToIdle) this.finishResponse();
   }
 }

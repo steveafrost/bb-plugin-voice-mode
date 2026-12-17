@@ -52,7 +52,12 @@ async function start(connectors: Record<string, Connector> = {}, mode = "auto", 
     },
     plugins: {
       experimental_discoverRpc: async ({ method }: Rpc) => ["voice-mode", ...Object.keys(connectors), ...Object.keys(connectors)]
-        .map((pluginId) => ({ method, pluginId })),
+        .map((pluginId) => {
+          const connector = connectors[pluginId];
+          const outputSchema = typeof connector === "object" && method === "realtimeConnection"
+            ? { properties: { protocol: { const: connector.protocol } } } : undefined;
+          return { method, pluginId, outputSchema };
+        }),
       callRpc: async (call: Rpc) => {
         requests.push(call);
         const provider = connectors[call.pluginId];
@@ -113,9 +118,15 @@ describe("candidate isolation", () => {
       sockets[0]!.open();
       sockets[0]!.emit({ type: "error", error: { message: "private" } });
       await tick();
-      expect(sockets).toHaveLength(1);
+      if (mode.startsWith("plugin")) {
+        expect(sockets).toHaveLength(2);
+        expect(sockets[1]!.url).toBe(sockets[0]!.url);
+        sockets[1]!.open();
+        sockets[1]!.emit({ type: "error", error: { message: "private" } });
+        await tick();
+      } else expect(sockets).toHaveLength(1);
     } else expect(sockets).toHaveLength(0);
-    expect(requests.map((r) => r.pluginId)).toEqual(["plugin", "plugin:a"].includes(mode) ? ["a"] : []);
+    expect(requests.map((r) => r.pluginId)).toEqual(["plugin", "plugin:a"].includes(mode) ? ["a", "a"] : []);
     expect(events().map((e) => e.type)).toEqual(["ERROR", "ENDED"]);
   });
 
@@ -367,6 +378,9 @@ describe("Gemini Live", () => {
       tools: [{ functionDeclarations: expect.any(Array) }],
     });
     expect(setup.tools[0].functionDeclarations.map((t: { name: string }) => t.name)).toEqual(["send_to_agent", "stop_agent", "get_agent_status"]);
+    for (const declaration of setup.tools[0].functionDeclarations.slice(1)) {
+      expect(declaration).not.toHaveProperty("parameters");
+    }
     expect(setup.tools[0].functionDeclarations[0].parameters).toMatchObject({
       type: "OBJECT", properties: { utterances: { type: "INTEGER" } },
     });

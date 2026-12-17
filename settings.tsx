@@ -341,6 +341,7 @@ function useVoiceSettings(): VoiceSettingsState {
   const [saving, setSaving] = useState(false);
   // The latest read or write; an older one that answers late is dropped.
   const request = useRef(0);
+  const writing = useRef(false);
 
   const load = useCallback(async () => {
     const id = ++request.current;
@@ -365,6 +366,8 @@ function useVoiceSettings(): VoiceSettingsState {
 
   const save = useCallback(
     async (patch: Partial<VoiceSettings>) => {
+      if (writing.current) return;
+      writing.current = true;
       const id = ++request.current;
       setSaving(true);
       setSaveError(null);
@@ -378,6 +381,7 @@ function useVoiceSettings(): VoiceSettingsState {
         // Put back what is really saved.
         if (id === request.current) void load();
       } finally {
+        writing.current = false;
         setSaving(false);
       }
     },
@@ -386,16 +390,25 @@ function useVoiceSettings(): VoiceSettingsState {
 
   const saveApiKey = useCallback(
     async (apiKey: string | null, gemini = false) => {
+      if (writing.current) return false;
+      writing.current = true;
+      const id = ++request.current;
       setSaving(true);
       setSaveError(null);
       try {
         const result = gemini ? await rpc.call("geminiApiKey.set", { apiKey }) : await rpc.call("apiKey.set", { apiKey });
-        setSnapshot((current) => current ? { ...current, ...result, nextStep: undefined } : current);
+        if (id === request.current) {
+          setSnapshot((current) => current ? {
+            ...current, ...result,
+            ...(apiKey && !current.connection.startsWith("plugin") ? { nextStep: undefined } : {}),
+          } : current);
+        }
         return true;
       } catch (error) {
         setSaveError(errorText(error));
         return false;
       } finally {
+        writing.current = false;
         setSaving(false);
       }
     },
@@ -427,10 +440,11 @@ function SettingsErrors({ state }: { state: VoiceSettingsState }) {
 export function VoiceBehaviorSettings(_props: PluginSettingsSectionProps) {
   const state = useVoiceSettings();
   const values = state.snapshot ?? DEFAULT_SETTINGS;
-  const locked = state.snapshot === null;
+  const locked = state.snapshot === null || state.saving;
   const tagLabel = useId();
   const family = state.snapshot?.family;
-  const unknownPlugin = !family && Boolean(state.snapshot?.detectedPlugins.length) && values.connection !== "openai-api-key";
+  const unknownPlugin = !family && Boolean(state.snapshot && selectedPlugin(state.snapshot)) &&
+    (values.connection === "auto" || values.connection.startsWith("plugin"));
   const showGemini = family === "gemini" || unknownPlugin || values.connection === "gemini-api-key";
 
   return (
@@ -502,12 +516,25 @@ export function VoiceBehaviorSettings(_props: PluginSettingsSectionProps) {
 
 type ConnectionStatus = { tone: "ok" | "warn"; label: string; detail: string };
 
+function selectedPlugin({ connection, detectedPlugins }: VoiceSettingsSnapshot) {
+  return connection.startsWith("plugin:")
+    ? detectedPlugins.find((p) => `plugin:${p.pluginId}` === connection) : detectedPlugins[0];
+}
+
+function configured(snapshot: VoiceSettingsSnapshot) {
+  const { connection, hasOpenaiApiKey, hasGeminiApiKey } = snapshot;
+  if (connection === "openai-api-key") return hasOpenaiApiKey;
+  if (connection === "gemini-api-key") return hasGeminiApiKey;
+  return Boolean(selectedPlugin(snapshot) || (connection === "auto" && (hasOpenaiApiKey || hasGeminiApiKey)));
+}
+
 /** What a session would use right now, in a few words. */
 export function connectionStatus(snapshot: VoiceSettingsSnapshot): ConnectionStatus {
   const { connection, detectedPlugins, hasOpenaiApiKey } = snapshot;
-  const first = connection.startsWith("plugin:")
-    ? detectedPlugins.find((p) => `plugin:${p.pluginId}` === connection) : detectedPlugins[0];
-  if (snapshot.nextStep) return { tone: "warn", label: "Connection needs attention", detail: snapshot.nextStep };
+  const first = selectedPlugin(snapshot);
+  if (snapshot.nextStep) return {
+    tone: "warn", label: configured(snapshot) ? "Connection needs attention" : "Not configured", detail: snapshot.nextStep,
+  };
   if ((connection === "auto" || connection.startsWith("plugin")) && first) {
     return { tone: "ok", label: `Plugin detected: ${first.pluginId}`,
       detail: connection === "auto" && detectedPlugins.length > 1 ? MULTIPLE_PLUGINS_NOTE : "" };
@@ -663,6 +690,7 @@ export function VoiceConnectionSettings(_props: PluginSettingsSectionProps) {
         <Select
           id="vm-connection"
           value={snapshot.connection}
+          disabled={state.saving}
           options={options}
           onChange={(connection) => void state.save({ connection })}
         />
@@ -706,7 +734,8 @@ export function VoiceConnectionSettings(_props: PluginSettingsSectionProps) {
       ) : null}
       {showGemini ? (
         <div id={geminiPanel} className="vm-settings-group">
-          <ApiKeyRow state={state} snapshot={snapshot} gemini nested={geminiOpen} />
+          <ApiKeyRow state={state} snapshot={snapshot} gemini
+            nested={snapshot.connection === "auto" && Boolean(snapshot.detectedPlugins.length) && !snapshot.hasGeminiApiKey} />
         </div>
       ) : null}
       {snapshot.connection.startsWith("plugin") && snapshot.hasGeminiApiKey ? (
@@ -843,7 +872,7 @@ export function VoiceModelSelectRow({
 export function VoiceModeModelSettings(_props: PluginSettingsSectionProps) {
   const rpc = useRpc<typeof voiceModeRpcContract>();
   const [selection, setSelection] = useState<VoiceModelSelection | null>(null);
-  const [geminiOnly, setGeminiOnly] = useState(false);
+  const [family, setFamily] = useState<"gemini" | "openai" | null>(null);
   const [needsSetup, setNeedsSetup] = useState(false);
   const [realtimeCatalog, setRealtimeCatalog] = useState<ScopeCatalogState>(EMPTY_CATALOG);
   const [transcribeCatalog, setTranscribeCatalog] = useState<ScopeCatalogState>(EMPTY_CATALOG);
@@ -892,19 +921,22 @@ export function VoiceModeModelSettings(_props: PluginSettingsSectionProps) {
         const errors: string[] = [];
         if (rt.status === "fulfilled") {
           setNeedsSetup(false);
-          setGeminiOnly(rt.value.family === "gemini");
+          setFamily(rt.value.family === "gemini" ? "gemini" : "openai");
           setRealtimeCatalog({ models: rt.value.models, latestModelsOnly: Boolean(rt.value.latestModelsOnly) });
         } else {
           setRealtimeCatalog((prev) => ({ ...prev, failed: true }));
           errors.push(errorText(rt.reason));
-          // A connector can support voice without publishing a catalog. Keep
-          // the right family on screen and don't repeat Connection's setup step.
-          void rpc.call("settings.get", null).then((snapshot) => {
+          // Resolve setup before exposing errors or controls for a guessed provider.
+          try {
+            const snapshot = await rpc.call("settings.get", null);
             if (request !== catalogRequest.current) return;
-            setGeminiOnly(snapshot.family === "gemini" || snapshot.connection === "gemini-api-key");
-            setNeedsSetup(Boolean(snapshot.nextStep) && !snapshot.detectedPlugins.length &&
-              !snapshot.hasOpenaiApiKey && !snapshot.hasGeminiApiKey);
-          }).catch(() => {});
+            setNeedsSetup(!configured(snapshot));
+            setFamily(snapshot.family ?? (snapshot.connection === "gemini-api-key" ? "gemini" :
+              snapshot.connection === "openai-api-key" ? "openai" : null));
+          } catch {
+            if (request !== catalogRequest.current) return;
+            setFamily(null);
+          }
         }
         if (stt.status === "fulfilled") {
           setTranscribeCatalog({ models: stt.value.models, latestModelsOnly: Boolean(stt.value.latestModelsOnly) });
@@ -952,7 +984,8 @@ export function VoiceModeModelSettings(_props: PluginSettingsSectionProps) {
     setRealtimeCatalog(EMPTY_CATALOG);
     setTranscribeCatalog(EMPTY_CATALOG);
     setDelegationCatalog(EMPTY_CATALOG);
-    setGeminiOnly(false);
+    setFamily(null);
+    setSaveError(null);
     setNeedsSetup(false);
     reload(false);
   });
@@ -1030,13 +1063,13 @@ export function VoiceModeModelSettings(_props: PluginSettingsSectionProps) {
       {catalogError ? <Message tone="error">{catalogError}</Message> : null}
       {saveError ? <Message tone="error">{saveError}</Message> : null}
 
-      {geminiOnly || geminiModels.length ? (
+      {geminiModels.length || (family === "gemini" && current.geminiModel) ? (
         <VoiceModelSelectRow id="vm-gemini-model" label="Gemini Live model"
           description="Uses Gemini’s built-in transcription." value={geminiLiveChoice(current.geminiModel)}
           catalog={{ ...realtimeCatalog, models: geminiModels }} loading={loading} disabled={locked}
           emptyOptionLabel="Connection default" onChange={(geminiModel) => void save({ geminiModel })} />
       ) : null}
-      {!geminiOnly ? (
+      {family === "openai" ? (
         <>
           <VoiceModelSelectRow
             id="vm-realtime-model"

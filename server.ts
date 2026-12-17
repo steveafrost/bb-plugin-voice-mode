@@ -30,7 +30,7 @@
 // they say.
 import { GEMINI_INPUT_HZ, GeminiSession, geminiAudio, geminiSetup, geminiText } from "./gemini";
 import { KEY_NAMES, keyStore } from "./key-store";
-import { bounded, candidates, providers, type Connection, type Candidate } from "./providers";
+import { bounded, candidates, providers, type Connection, type Candidate, type StoredModels } from "./providers";
 import { DEFAULT_GEMINI_MODEL, GEMINI_VOICES, SETUP_STEP, geminiLiveChoice, isGeminiLiveModel, isGeminiModel } from "./voice-options";
 import {
   PluginCliError,
@@ -314,11 +314,12 @@ export default async function plugin(bb: BbPluginApi) {
     announceSettings();
     announceConnection();
   });
-  const provider = providers(bb, keys.read);
+  const provider = providers(bb, keys.read, () => announceSettings());
   const settingsMigrationPending = (await kv.get<boolean>(SETTINGS_MIGRATED_KEY)) !== true;
   // bb reads only declared keys, and draws a Configuration card for every one
   // declared. So declare the old fields only on the load that moves them, and
-  // nothing at all once the key has a file of its own.
+  // nothing at all once the key has a file of its own. Missing migration
+  // markers alone cannot distinguish a fresh install from a legacy host.
   const legacyDescriptors: Record<string, PluginSettingDescriptor> = {
     ...(settingsMigrationPending ? LEGACY_SETTINGS : {}),
     ...keys.descriptors,
@@ -427,10 +428,10 @@ export default async function plugin(bb: BbPluginApi) {
   bb.events.on("thread.failed", ({ thread }) => each(thread.id, (w) => w.settled({ failed: true, text: null })));
   bb.events.on("interaction.pending", ({ thread }) => each(thread.id, (w) => w.pending()));
 
-  async function loadStoredModelSelection(): Promise<VoiceModelSelection> {
+  async function loadStoredModelSelection(): Promise<StoredModels> {
     // Validate each field independently: one corrupt value must not reset
     // another provider's explicit choice on the next settings write.
-    const stored = await bb.storage.kv.get<Partial<Record<keyof VoiceModelSelection, unknown>>>(MODEL_KV_KEY);
+    const stored = await bb.storage.kv.get<Partial<Record<keyof StoredModels, unknown>>>(MODEL_KV_KEY);
     const read = (key: keyof VoiceModelSelection) => {
       const raw = stored?.[key];
       return typeof raw === "string" ? raw.trim() : "";
@@ -438,17 +439,19 @@ export default async function plugin(bb: BbPluginApi) {
     const openai = (id: string) => isGeminiModel(id) ? "" : id;
     // A legacy single picker may already contain a Gemini id. Never apply
     // it to OpenAI, even on an automatic fallback or a host upgrade.
+    const preferredFamily = stored?.preferredFamily;
     const realtimeModel = read("realtimeModel");
     const geminiModel = geminiLiveChoice(read("geminiModel")) || geminiLiveChoice(realtimeModel);
     return {
       realtimeModel: openai(realtimeModel),
+      ...(preferredFamily === "gemini" || preferredFamily === "openai" ? { preferredFamily } : {}),
       ...(geminiModel ? { geminiModel } : {}),
       transcribeModel: openai(read("transcribeModel")),
       delegationModel: openai(read("delegationModel")),
     };
   }
 
-  const withDefaultModels = (selection: VoiceModelSelection): VoiceModelSelection => ({
+  const withDefaultModels = ({ preferredFamily: _, ...selection }: StoredModels): VoiceModelSelection => ({
     ...selection,
     transcribeModel: selection.transcribeModel || DEFAULT_TRANSCRIBE_MODEL,
   });
@@ -474,13 +477,20 @@ export default async function plugin(bb: BbPluginApi) {
     if ([patch.realtimeModel, patch.transcribeModel, patch.delegationModel].some((id) => id && isGeminiModel(id.trim()))) {
       throw new Error("Use geminiModel for Gemini Live models.");
     }
-    const next: VoiceModelSelection = {
+    const next: StoredModels = {
       geminiModel: geminiModel ?? current.geminiModel,
       realtimeModel: patch.realtimeModel !== undefined ? patch.realtimeModel.trim() : current.realtimeModel,
       transcribeModel: patch.transcribeModel !== undefined ? patch.transcribeModel.trim() : current.transcribeModel,
       delegationModel: patch.delegationModel !== undefined ? patch.delegationModel.trim() : current.delegationModel,
     };
     if (!next.geminiModel) delete next.geminiModel;
+    if (next.geminiModel && next.realtimeModel) {
+      // A single picker change breaks the tie without erasing the other
+      // provider's saved choice. A bulk import has no implied preference.
+      if (patch.geminiModel === undefined && patch.realtimeModel !== undefined) next.preferredFamily = "openai";
+      else if (patch.realtimeModel === undefined && patch.geminiModel !== undefined) next.preferredFamily = "gemini";
+      else if (current.preferredFamily) next.preferredFamily = current.preferredFamily;
+    }
     await bb.storage.kv.set(MODEL_KV_KEY, next);
     if (lastFailure) { lastFailure = undefined; announceSettings(); }
     bb.realtime.publish(MODEL_SETTINGS_CHANNEL, { at: Date.now() });
@@ -657,7 +667,7 @@ export default async function plugin(bb: BbPluginApi) {
               await writeConfig(key, value.trim());
               return configResult(
                 options.json,
-                key === "openaiApiKey" || key === "geminiApiKey" ? `Saved the ${KEY_NAMES[key]} API key.` : `Set ${key} to ${value.trim() || "its default"}.`,
+                key === "openaiApiKey" || key === "geminiApiKey" ? `${value.trim() ? "Saved" : "Removed"} the ${KEY_NAMES[key]} API key.` : `Set ${key} to ${value.trim() || "its default"}.`,
               );
             },
           }),
@@ -719,6 +729,9 @@ export default async function plugin(bb: BbPluginApi) {
     let live = false;
     const activeLiveResponses = new Map<string, { delegationId: string; isFollowUp: boolean }>();
     const latestResponseByDelegation = new Map<string, string>();
+    // Keep late follow-ups tool-locked without blocking newer delegations.
+    const followUpLocks = new Set<string>();
+    let undelegatedSpeech = false;
     let pendingFollowUp: { eventId: string; delegationId: string } | null = null;
     const pendingContinuations = new Map<string, number>();
     const followUpRefusals = new Map<string, number>();
@@ -739,10 +752,12 @@ export default async function plugin(bb: BbPluginApi) {
     // their conversation item; transcripts land asynchronously.
     type Utterance = { itemId: string; text: string | null; done: boolean; wake: Array<() => void> };
     const utterances: Utterance[] = [];
+    const claimed = new Map<string, Utterance>();
+    let transcriptionQueue = Promise.resolve();
     // Items already forwarded (or dropped), so a late transcript can't requeue one.
     const settledItems = new Set<string>();
     const utteranceFor = (itemId: string): Utterance => {
-      let found = utterances.find((u) => u.itemId === itemId);
+      let found = claimed.get(itemId) ?? utterances.find((u) => u.itemId === itemId);
       if (!found && settledItems.has(itemId)) return { itemId, text: null, done: true, wake: [] };
       if (!found) {
         found = { itemId, text: null, done: false, wake: [] };
@@ -761,11 +776,13 @@ export default async function plugin(bb: BbPluginApi) {
       utterance.done
         ? Promise.resolve()
         : new Promise<void>((resolve) => {
-            const timer = setTimeout(resolve, TRANSCRIPT_WAIT_MS);
-            utterance.wake.push(() => {
+            const wake = () => {
               clearTimeout(timer);
               resolve();
-            });
+            };
+            const timer = setTimeout(wake, TRANSCRIPT_WAIT_MS);
+            timer.unref?.();
+            utterance.wake.push(wake);
           });
     // A forgotten session keeps streaming mic audio to a paid API, so end it
     // after IDLE_MS with nobody talking and no reply playing; while an agent
@@ -877,6 +894,7 @@ export default async function plugin(bb: BbPluginApi) {
       commentaryTimer = null;
       clearTimeout(handshake);
       gemini?.close();
+      for (const item of claimed.values()) for (const wake of item.wake.splice(0)) wake();
       liveTracker.close();
       const watching = watchers.get(threadId);
       watching?.delete(turnEvents);
@@ -957,8 +975,9 @@ export default async function plugin(bb: BbPluginApi) {
         return;
       }
       if (activeLiveResponses.size > 0 || pendingFollowUp !== null || pendingTools.size > 0) return;
-      sendsAllowed = 0;
-      stopsAllowed = 0;
+      // Commentary cannot authorize another action on an old delegation.
+      // Speech still waiting for its first delegation remains eligible.
+      if (!undelegatedSpeech || !liveTracker.pending) sendsAllowed = stopsAllowed = 0;
       liveTracker.closeUser();
       for (const item of queuedUpdates.splice(0)) sendCommentary(formatUpdate(item, true), true);
     }
@@ -973,6 +992,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (delegationId === undefined) return;
       pendingContinuations.delete(delegationId);
       const id = eventId();
+      followUpLocks.add(delegationId);
       pendingFollowUp = { eventId: id, delegationId };
       toUpstream({ type: "response.create", event_id: id });
     }
@@ -1002,6 +1022,7 @@ export default async function plugin(bb: BbPluginApi) {
             return "Not sent: send at most one message per thing the user says, and only what the user asked for. Ask the user if they want it sent.";
           }
           let text: string;
+          let retry: Utterance[] = [];
           if (messageText === "rewritten") {
             text = typeof args.text === "string" ? args.text.trim() : "";
             if (!text) return "Error: text is required.";
@@ -1034,24 +1055,46 @@ export default async function plugin(bb: BbPluginApi) {
             const picked = utterances.slice(-count);
             if (!picked.length) return "Not sent: nothing the user said is waiting to be sent.";
             sendsAllowed -= 1;
-            await Promise.all(picked.map(whenTranscribed));
+            // Claim before yielding, but keep late ASR addressable by item ID.
+            for (const u of utterances.splice(0)) settledItems.add(u.itemId);
+            for (const u of picked) claimed.set(u.itemId, u);
+            // Start all timers immediately but forward in speech order.
+            const transcripts = Promise.all(picked.map(whenTranscribed));
+            transcriptionQueue = Promise.all([transcriptionQueue, transcripts]).then(() => {});
+            await transcriptionQueue;
+            for (const u of picked) claimed.delete(u.itemId);
             if (closed || !valid()) return "Session closed.";
-            // Forwarded words never go out twice, even if this send fails.
-            for (const u of utterances.splice(0, utterances.indexOf(picked[picked.length - 1]) + 1)) settledItems.add(u.itemId);
+            retry = picked;
             text = picked
               .map((u) => u.text)
               .filter(Boolean)
               .join("\n");
             if (!text) return "Not sent: the user's words couldn't be transcribed. Ask them to say it again.";
           }
-          const { prefixMessages } = await loadSettings();
-          if (closed || !valid()) return "Session closed.";
-          await bb.sdk.threads.send({
-            threadId,
-            mode: "auto",
-            input: [{ type: "text", text: (prefixMessages ? VOICE_PREFIX : "") + truncate(text, MAX_INSTRUCTION_CHARS), mentions: [] }],
-          });
-          awaitingResult = true;
+          let previous: { awaiting: boolean; settled: number; events: number } | undefined;
+          try {
+            const { prefixMessages } = await loadSettings();
+            if (closed || !valid()) return "Session closed.";
+            // The host can publish the entire turn before send resolves.
+            previous = { awaiting: awaitingResult, settled: settledSeq, events: turnEventSeq };
+            awaitingResult = true;
+            await bb.sdk.threads.send({
+              threadId,
+              mode: "auto",
+              input: [{ type: "text", text: (prefixMessages ? VOICE_PREFIX : "") + truncate(text, MAX_INSTRUCTION_CHARS), mentions: [] }],
+            });
+          } catch {
+            if (previous && previous.settled === settledSeq && previous.events === turnEventSeq) {
+              awaitingResult = previous.awaiting;
+            }
+            if (closed || !valid()) return "Session closed.";
+            if (retry.length && !utterances.length && !claimed.size && !gemini) {
+              utterances.push(...retry);
+              sendsAllowed = 1;
+            }
+            toBrowser({ type: "TOOL", name: "send_failed", detail: "Could not send to the agent. Please try again." });
+            return "Error: could not send to the agent. Ask the user to try again.";
+          }
           toBrowser({ type: "TOOL", name, detail: text });
           // The user may have answered the question since bb last said it was open.
           await recheckBlocked();
@@ -1189,11 +1232,13 @@ export default async function plugin(bb: BbPluginApi) {
       const responseKey = typeof nestedResponseId === "string" ? nestedResponseId : "";
       switch (nested.type) {
         case "response.created": {
-          const isFollowUp = pendingFollowUp !== null && pendingFollowUp.delegationId === delegationId;
-          if (isFollowUp) pendingFollowUp = null;
+          const locked = followUpLocks.delete(delegationId);
+          const isFollowUp = locked || pendingFollowUp !== null;
+          // An older, superseded follow-up must not unlock the current one.
+          if (!locked || pendingFollowUp?.delegationId === delegationId) pendingFollowUp = null;
           const id = responseKey || delegationId || eventId();
           activeLiveResponses.set(id, { delegationId, isFollowUp });
-          if (delegationId) latestResponseByDelegation.set(delegationId, id);
+          latestResponseByDelegation.set(delegationId, id);
           break;
         }
         case "response.output_item.done": {
@@ -1203,7 +1248,7 @@ export default async function plugin(bb: BbPluginApi) {
           const currentResponse = currentId ? activeLiveResponses.get(currentId) : undefined;
           const inFollowUp = currentResponse
             ? currentResponse.isFollowUp
-            : pendingFollowUp?.delegationId === delegationId;
+            : followUpLocks.has(delegationId);
           if (!inFollowUp) {
             onFunctionCall(String(item.call_id), String(item.name), String(item.arguments ?? ""), delegationId);
             break;
@@ -1293,6 +1338,7 @@ export default async function plugin(bb: BbPluginApi) {
           if (!result) break;
           lastActivity = Date.now();
           lastUserTranscriptAt = lastActivity;
+          undelegatedSpeech = true;
           if (result.started) {
             sendsAllowed = 1;
             stopsAllowed = 1;
@@ -1308,7 +1354,14 @@ export default async function plugin(bb: BbPluginApi) {
         case "session.delegation.created": {
           const delegation = (event.delegation ?? {}) as { id?: unknown };
           const offset = numberOrUndefined(event.offset_ms);
-          if (typeof delegation.id === "string" && offset !== undefined) delegationOffsets.set(delegation.id, offset);
+          if (typeof delegation.id === "string") {
+            if (pendingFollowUp && pendingFollowUp.delegationId !== delegation.id) {
+              pendingFollowUp = null;
+              respondLive();
+            }
+            if (offset !== undefined) delegationOffsets.set(delegation.id, offset);
+            undelegatedSpeech = offset !== undefined && liveTracker.hasSpeechAfter(offset + DELEGATION_SPEECH_SLACK_MS);
+          }
           break;
         }
         case "session.commentary.appended":
@@ -1329,6 +1382,7 @@ export default async function plugin(bb: BbPluginApi) {
           } else if (error.client_event_id && error.client_event_id === pendingFollowUp?.eventId) {
             const { delegationId } = pendingFollowUp;
             pendingFollowUp = null;
+            followUpLocks.delete(delegationId);
             pendingContinuations.delete(delegationId);
             followUpRefusals.delete(delegationId);
             sendCommentary(FOLLOW_UP_FALLBACK, false);
@@ -1515,7 +1569,8 @@ export default async function plugin(bb: BbPluginApi) {
             return;
           }
           if (!ready) {
-            if (message.error || message.type === "error" || message.type === "session.closed" || message.goAway) return failed();
+            if (message.error || message.type === "error") return failed(true);
+            if (message.type === "session.closed" || message.goAway) return failed();
             const configured = gemini ? Boolean(message.setupComplete) : message.type === (live ? "session.started" : "session.updated");
             if (!configured) return; // No audio, tools or provider state before setup acknowledgement.
             clearTimeout(handshake);
@@ -1530,7 +1585,7 @@ export default async function plugin(bb: BbPluginApi) {
               item: { type: "message", role: "user", content: [{ type: "input_text", text: startContext }] },
             });
             toBrowser({ type: "READY", inputHz: gemini ? GEMINI_INPUT_HZ : SAMPLE_RATE, outputHz: SAMPLE_RATE });
-            toBrowser({ type: "AGENT_STATUS", status: blocked ? "waiting for you" : startStatus });
+            if (!turnEventSeq) toBrowser({ type: "AGENT_STATUS", status: blocked ? "waiting for you" : startStatus });
             respondIfIdle();
             return;
           }
@@ -1576,20 +1631,26 @@ export default async function plugin(bb: BbPluginApi) {
       // Watch first, so a turn that changes state while we load isn't missed.
       if (!watchers.has(threadId)) watchers.set(threadId, new Set());
       watchers.get(threadId)!.add(turnEvents);
+      // Capture a settlement even if the initial snapshot still says active.
+      awaitingResult = true;
       const thread = await bb.sdk.threads.get({ threadId });
-      if (thread.status === "active" || thread.status === "starting") awaitingResult = true;
-      if (await hasPendingInteraction(threadId)) blocked = true;
-      startStatus = thread.status;
+      if (closed) return;
+      if (!turnEventSeq) {
+        awaitingResult = thread.status === "active" || thread.status === "starting";
+        startStatus = thread.status;
+      }
+      const pending = await hasPendingInteraction(threadId);
+      if (!turnEventSeq) blocked = pending;
       const { output } = await bb.sdk.threads.output({ threadId });
-      const [current, picks] = await Promise.all([loadSettings(), loadModelSelection()]);
+      const [current, stored] = await Promise.all([loadSettings(), loadStoredModelSelection()]);
+      const picks = { ...withDefaultModels(stored), preferredFamily: stored.preferredFamily };
       const mode = current.connection;
       const plugins = mode === "openai-api-key" || mode === "gemini-api-key" ? [] : await provider.discover();
       const remaining = candidates(mode, plugins);
       if (closed) return;
       messageText = current.messageText;
       startContext = contextUpdate(thread.title ?? thread.titleFallback ?? "Untitled", output);
-      endActiveSession?.();
-      endActiveSession = shutdown;
+
       let attempted: Candidate | undefined;
       let delegationFailed = false;
       async function attempt(retry?: Candidate): Promise<void> {
@@ -1605,12 +1666,12 @@ export default async function plugin(bb: BbPluginApi) {
           return fail(new Error(step));
         }
         try {
-          const connection = await bounded(provider.resolve(source, picks, Boolean(retry)));
+          const connection = await bounded((signal) => provider.resolve(source, picks, Boolean(retry), signal));
           if (closed) return;
           if (!connection) return attempt();
           attempted = source;
           delegationFailed = false;
-          const delegation = await bounded(resolveDelegation(connection, picks.delegationModel));
+          const delegation = await bounded(() => resolveDelegation(connection, picks.delegationModel));
           if (closed) return;
           connect(connection, current, picks, delegation, (refresh) => {
             // Preserve one credential refresh for the last plugin. If there is
@@ -1636,6 +1697,8 @@ export default async function plugin(bb: BbPluginApi) {
         idleTimer.unref?.();
         bb.log.debug(`voice session ${threadId}: websocket opened`);
         if (!/^thr_[a-z0-9]+$/u.test(threadId)) return fail(new Error("Missing or invalid threadId"));
+        endActiveSession?.();
+        endActiveSession = shutdown;
         start().catch(fail);
       },
       onMessage(_socket, data) {

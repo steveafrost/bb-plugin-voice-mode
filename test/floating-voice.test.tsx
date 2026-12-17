@@ -144,6 +144,21 @@ describe("the floating pill's style", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it.each([
+    ["listening", "Sent to agent: private request", null, "Sent to agent"],
+    ["listening", "Agent: Could not send to the agent.", null, "Send failed. Try again"],
+    ["listening", "", "waiting for you", "Answer in bb"],
+    ["listening", "", "error", "Agent failed"],
+    ["error", "Add an OpenAI or Gemini API key in Voice Mode settings.", null, "Add a key in Voice Mode settings"],
+  ])("shows actionable status without exposing the transcript: %s %s %s", async (phase, caption, agentStatus, label) => {
+    const notice = caption?.startsWith("Sent") ? "send_to_agent" : caption?.startsWith("Agent:") ? "send_failed" : null;
+    const state = { ...STATE, phase, caption, agentStatus, notice };
+    await answer(0, "compact");
+    await setSession({ ...SESSION, state, getState: () => state });
+    expect(pill()?.textContent).toContain(label);
+    expect(pill()?.textContent).not.toContain("private request");
+  });
+
   it("draws nothing while the style is still loading, then the right one, never the other first", async () => {
     await setSession(SESSION);
     expect(pill()).toBeNull();

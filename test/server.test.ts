@@ -502,13 +502,12 @@ describe("connection", () => {
     },
   );
 
-  it("falls back to the API key in auto mode when the catalog plugin fails, and not in plugin mode", async () => {
+  it("does not use a personal key when the selected connector catalog fails", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => ({ data: [{ id: "gpt-realtime-2" }] }) })));
     const failing = { connectionPlugin: true, catalogError: new Error("Missing proxy token") };
     const auto = await startSession({ ...failing, settings: { openaiApiKey: "sk-test" } });
-    expect(await auto.harness.callRpc("models.list", { scope: "realtime" })).toEqual({
-      models: [{ id: "gpt-realtime-2", name: "gpt-realtime-2", vendor: "openai", api: "openai-realtime" }],
-    });
+    await expect(auto.harness.callRpc("models.list", { scope: "realtime" })).rejects.toThrow("Check your connection");
+    expect(fetch).not.toHaveBeenCalled();
     const noKey = await startSession(failing);
     await expect(noKey.harness.callRpc("models.list", { scope: "realtime" })).rejects.toThrow("Check your connection");
     const pluginOnly = await startSession({ ...failing, settings: { connection: "plugin", openaiApiKey: "sk-test" } });
@@ -2098,6 +2097,9 @@ describe("gpt-live", () => {
 
     const early = await liveSession({}, { started: false });
     early.upstream.emit({ type: "error", error: { code: "invalid_request", message: "bad session" } });
+    await flush();
+    expect(FakeUpstream.last).not.toBe(early.upstream);
+    FakeUpstream.last!.emit({ type: "error", error: { code: "invalid_request" } });
     await flush();
     expect(early.toBrowser()).toContainEqual({ type: "ERROR", message: "Check the voice connector’s settings in bb." });
   });

@@ -38,11 +38,15 @@ const RealtimeConnection = z.object({
 export type Connection = z.infer<typeof RealtimeConnection> & { source: Candidate };
 
 /** Bound both discovery and a connector that never answers; late results cannot open sockets. */
-export async function bounded<T>(work: Promise<T>): Promise<T> {
+export async function bounded<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await Promise.race([work, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("Voice provider timed out")), 10000);
+    return await Promise.race([work(controller.signal), new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error("Voice provider timed out"));
+      }, 10000);
       timer.unref?.();
     })]);
   } finally {
@@ -75,23 +79,35 @@ export function candidates(mode: Mode, plugins: { pluginId: string }[]): Candida
   return [mode];
 }
 
-export function providers(bb: BbPluginApi, readKey: (name: KeyName) => Promise<string>) {
-  // Only remember protocol hints, never a URL, header or other session material.
-  const known = new Map<string, Family>();
+export type StoredModels = VoiceModelSelection & { preferredFamily?: Family };
+
+export function providers(bb: BbPluginApi, readKey: (name: KeyName) => Promise<string>, changed: () => void = () => {}) {
+  // A connector's capabilities and the protocol used for one session differ.
+  const known = new Map<string, Family | "multi">();
+  const observed = new Map<string, Family>();
+  const remember = (id: string, value: Family | "multi") => {
+    if (known.get(id) === value) return;
+    known.set(id, value);
+    changed();
+  };
   async function discover() {
     const ids = new Set<string>();
     try {
-      const methods = await bounded(bb.sdk.plugins.experimental_discoverRpc({ method: CONNECTION_RPC }));
+      const methods = await bounded((signal) => bb.sdk.plugins.experimental_discoverRpc({ method: CONNECTION_RPC, signal }));
       for (const entry of methods) {
         const { pluginId, method, outputSchema } = entry;
         if (method !== CONNECTION_RPC || pluginId === "voice-mode" || !ConnectionMode.safeParse(`plugin:${pluginId}`).success) continue;
-        const spec = outputSchema?.properties as { protocol?: { const?: string; enum?: string[] } } | undefined;
-        const schema = spec?.protocol;
-        const declared = schema?.const ? [schema.const] : schema?.enum;
-        if (Array.isArray(declared)) {
-          const supported = protocols.filter((p) => declared.includes(p));
+        type Schema = { properties?: { protocol?: { const?: string; enum?: string[] } }; oneOf?: Schema[]; anyOf?: Schema[] };
+        const spec = outputSchema as Schema | undefined;
+        const variants = spec?.oneOf ?? spec?.anyOf ?? [spec];
+        const declarations = variants.map((v) => {
+          const protocol = v?.properties?.protocol;
+          return protocol?.const ? [protocol.const] : protocol?.enum;
+        });
+        if (declarations.length && declarations.every(Array.isArray)) {
+          const supported = protocols.filter((p) => declarations.flat().includes(p));
           if (!supported.length) continue;
-          if (new Set(supported.map(familyOf)).size === 1) known.set(pluginId, familyOf(supported[0]!));
+          known.set(pluginId, new Set(supported.map(familyOf)).size === 1 ? familyOf(supported[0]!) : "multi");
         }
         ids.add(pluginId);
       }
@@ -102,10 +118,12 @@ export function providers(bb: BbPluginApi, readKey: (name: KeyName) => Promise<s
   function family(source: Candidate | undefined) {
     if (source === "openai-api-key") return "openai";
     if (source === "gemini-api-key") return "gemini";
-    return source && known.get(source.slice(7));
+    const id = source?.slice(7);
+    const hint = id ? known.get(id) ?? observed.get(id) : undefined;
+    return hint === "multi" ? undefined : hint;
   }
 
-  async function resolve(source: Candidate, picks: VoiceModelSelection, refresh: boolean): Promise<Connection | null> {
+  async function resolve(source: Candidate, picks: StoredModels, refresh: boolean, signal = new AbortController().signal): Promise<Connection | null> {
     if (source === "gemini-api-key") {
       const key = await readKey("geminiApiKey");
       if (!key) return null;
@@ -123,36 +141,53 @@ export function providers(bb: BbPluginApi, readKey: (name: KeyName) => Promise<s
     }
     const pluginId = source.slice(7);
     const request = async (model?: string) => RealtimeConnection.parse(await bb.sdk.plugins.callRpc({
-      pluginId, method: CONNECTION_RPC, outputSchema: RealtimeConnection,
+      pluginId, method: CONNECTION_RPC, outputSchema: RealtimeConnection, signal,
       input: { ...(refresh ? { refresh: true } : {}), ...(model ? { model } : {}) },
     }));
     // Discovery doesn't guarantee a protocol. Never probe a connector with a guessed model.
     let connection = await request();
-    const provider = familyOf(connection.protocol);
-    if (refresh && known.has(pluginId) && known.get(pluginId) !== provider) {
+    signal.throwIfAborted();
+    const initial = familyOf(connection.protocol);
+    const gemini = geminiLiveChoice(picks.geminiModel);
+    const preferred = gemini && picks.realtimeModel ? picks.preferredFamily :
+      gemini ? "gemini" : picks.realtimeModel ? "openai" : undefined;
+    // A saved pick can predate discovery (e.g. after a restart). Confirm
+    // cross-family support on this connector before sending that model.
+    if (preferred && preferred !== initial && !known.has(pluginId)) {
+      try { await catalog(source, "realtime", false, signal); }
+      catch { signal.throwIfAborted(); }
+    }
+    if (refresh && family(source) && family(source) !== initial) {
       throw new Error("Connector changed providers during refresh");
     }
-    known.set(pluginId, provider);
-    const override = provider === "gemini" ? geminiLiveChoice(picks.geminiModel) : picks.realtimeModel;
+    const provider = known.get(pluginId) === "multi" && preferred ? preferred : initial;
+    const override = provider === "gemini" ? gemini : picks.realtimeModel;
     if (override && override !== connection.model) {
       try {
         connection = await request(override);
+        signal.throwIfAborted();
         if (familyOf(connection.protocol) !== provider) throw new Error("Connector changed providers");
       } catch (error) {
         if (!rejectsOverride(error)) throw error;
         bb.log.debug("Voice connector rejected the model override; using its default.");
       }
     }
-    if (provider === "gemini") connection.model ||= override || DEFAULT_GEMINI_MODEL;
+    signal.throwIfAborted();
+    if (!known.has(pluginId) && observed.get(pluginId) !== initial) {
+      observed.set(pluginId, initial);
+      changed();
+    }
+    if (connection.protocol === "gemini-live") connection.model ||= gemini || DEFAULT_GEMINI_MODEL;
     return { ...connection, source };
   }
 
-  async function catalog(source: Candidate, scope: Scope, refresh: boolean): Promise<Catalog | null> {
+  async function catalog(source: Candidate, scope: Scope, refresh: boolean, signal: AbortSignal): Promise<Catalog | null> {
     if (source === "openai-api-key") {
       const key = await readKey("openaiApiKey");
       if (!key) return null;
+      signal.throwIfAborted();
       const response = await fetch("https://api.openai.com/v1/models", {
-        method: "GET", headers: { authorization: `Bearer ${key}` }, redirect: "error", signal: AbortSignal.timeout(10000),
+        method: "GET", headers: { authorization: `Bearer ${key}` }, redirect: "error", signal,
       });
       if (!response.ok) throw new Error("OpenAI model list unavailable");
       const payload = await response.json() as { data?: Array<{ id: string; created?: number }> };
@@ -169,8 +204,9 @@ export function providers(bb: BbPluginApi, readKey: (name: KeyName) => Promise<s
       const key = await readKey("geminiApiKey");
       if (!key) return null;
       if (scope !== "realtime") return { family: "gemini", models: [] };
+      signal.throwIfAborted();
       const response = await fetch(`https://${GEMINI_HOST}/v1beta/models?pageSize=1000`, {
-        headers: { "x-goog-api-key": key }, redirect: "error", signal: AbortSignal.timeout(10000),
+        headers: { "x-goog-api-key": key }, redirect: "error", signal,
       });
       if (!response.ok) throw new Error("Gemini model list unavailable");
       const payload = await response.json() as {
@@ -182,25 +218,28 @@ export function providers(bb: BbPluginApi, readKey: (name: KeyName) => Promise<s
     }
     const pluginId = source.slice(7);
     if (scope !== "realtime" && family(source) === "gemini") return { family: "gemini", models: [] };
-    const methods = await bb.sdk.plugins.experimental_discoverRpc({ method: "models.list" });
+    const methods = await bb.sdk.plugins.experimental_discoverRpc({ method: "models.list", signal });
+    signal.throwIfAborted();
     if (!methods.some((entry) => entry.pluginId === pluginId && entry.method === "models.list")) return null;
     const result = await bb.sdk.plugins.callRpc({
-      pluginId, method: "models.list", outputSchema: ProviderModelsOutput,
+      pluginId, method: "models.list", outputSchema: ProviderModelsOutput, signal,
       input: { scope: scope === "delegation" ? "chat" : scope,
         ...(scope !== "realtime" ? { vendor: "openai" } : {}), ...(refresh ? { refresh: true } : {}) },
     });
+    signal.throwIfAborted();
+    const declared = known.get(pluginId);
     const models = result.models.filter((m) => {
       if (scope === "realtime") {
         const kind = catalogFamily(m);
-        return kind && (!family(source) || family(source) === kind);
+        return kind && (!declared || declared === "multi" || declared === kind);
       }
       if (m.vendor.toLowerCase() !== "openai" || isGeminiModel(m.id)) return false;
       return scope !== "delegation" || (isOpenAiDelegationModel(m.id) &&
         (!m.api || m.api === "openai-responses" || m.api === "openai-completions"));
     });
-    if (scope === "realtime" && models.length && !family(source)) {
+    if (scope === "realtime" && models.length && !known.has(pluginId)) {
       const families = new Set(models.map(catalogFamily));
-      if (families.size === 1) known.set(pluginId, catalogFamily(models[0]!)!);
+      remember(pluginId, families.size === 1 ? catalogFamily(models[0]!)! : "multi");
     }
     return { ...result, models, ...(family(source) === "gemini" ? { family: "gemini" as const } : {}) };
   }
@@ -208,18 +247,17 @@ export function providers(bb: BbPluginApi, readKey: (name: KeyName) => Promise<s
   async function list(mode: Mode, scope: Scope, refresh = false): Promise<Catalog> {
     const plugins = mode === "openai-api-key" || mode === "gemini-api-key" ? [] : await discover();
     const sources = candidates(mode, plugins);
-    // Catalog availability isn't a connection failure: a working Gemini
-    // connector without models.list must not get an OpenAI model picker.
-    const primary = plugins.length ? family(sources[0]) : undefined;
-    let unavailable = false;
+    // Only skip absent keys. A missing or failed catalog is not permission
+    // to send a request with a different provider's credentials.
     for (const source of sources) {
-      if (primary && primary !== family(source)) continue;
       try {
-        const result = await bounded(catalog(source, scope, refresh));
+        const result = await bounded((signal) => catalog(source, scope, refresh, signal));
         if (result) return result;
-      } catch { unavailable = true; }
+        if (source.startsWith("plugin:")) break;
+      } catch {
+        throw new Error("Could not list voice models. Check your connection in Voice Mode settings.");
+      }
     }
-    if (unavailable) throw new Error("Could not list voice models. Check your connection in Voice Mode settings.");
     if (plugins.length && sources.length) throw new Error("This connector has no model list. Leave the connection default selected.");
     throw new Error(mode.startsWith("plugin") ? "Enable your selected voice connector." :
       mode === "gemini-api-key" ? "Add a Gemini API key in Voice Mode settings." : SETUP_STEP);
