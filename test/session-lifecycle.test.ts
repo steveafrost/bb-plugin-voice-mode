@@ -71,6 +71,15 @@ afterEach(async () => {
 });
 
 describe("VoiceSession lifecycle", () => {
+  it("starts and returns to the off state with an explicit empty confirmation", async () => {
+    const session = sessionFor("thr_empty_prompt");
+    expect(session.state.confirmation).toBeNull();
+    await session.start();
+    expect(session.state.confirmation).toBeNull();
+    await session.stop();
+    expect(session.state.confirmation).toBeNull();
+  });
+
   it.each(["disconnect", "end", "stop"])("routes only current confirmation controls and clears on %s", async (reason) => {
     const session = sessionFor("thr_prompt");
     await session.start();

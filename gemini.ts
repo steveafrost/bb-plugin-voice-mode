@@ -99,11 +99,20 @@ type Proposal = {
   message: string;
   context: string;
   changed?: boolean;
+  // Only the original readback can still receive request suffixes.
+  // A repeated readback starts a new reply after the previous yes.
+  replyStart?: number;
   retry?: { turn: number; id: string };
 };
 const withContext = (context: string, text: string) => context ? `${context}\n${text}` : text;
 
-const affirmative = /^(?:yes(?:[, ]+please|[, ]+go ahead)?|go ahead|(?:i )?confirm(?:ed)?)[.!]*$/i;
+const affirmatives = ["yes", "yes please", "yes go ahead", "go ahead", "confirm", "confirmed", "i confirm", "i confirmed"];
+function matchesAffirmative(text: string, finished = true) {
+  // Preserve the separator in "Yes," so it is a prefix, not a final yes.
+  const phrase = text.toLowerCase().replace(/^yes[, ]+/, "yes ");
+  return affirmatives.includes(phrase.replace(/[.!]+$/, "")) ||
+    (!finished && affirmatives.some((reply) => reply.startsWith(phrase)));
+}
 const decline = /^(?:no|nope|cancel|never mind|nevermind|don't|do not|wait)\b/i;
 const denied = "Not allowed: wait for the user to speak.";
 
@@ -239,18 +248,13 @@ export class GeminiSession {
     if (input) {
       if (input.text) {
         this.input += input.text;
-        if (this.proposal?.turn === this.turn && !this.proposal.retry) {
+        if (this.proposal?.turn === this.turn && this.proposal.replyStart === undefined) {
           // The readback already went out. Never apply a yes to an older
           // snapshot, or a rewrite that predates the additional words.
           this.proposal.heard += input.text;
           this.proposal.message = withContext(this.proposal.context, this.proposal.heard.trim());
           this.proposal.changed = true;
           this.showProposal(this.proposal);
-        } else if (this.proposal && this.input.trim() && !affirmative.test(this.input.trim())) {
-          // Disable clicks as soon as a correction arrives, not when a
-          // later tool call finally asks us to interpret the reply.
-          this.rejected = this.proposal;
-          this.invalidateProposal();
         }
         this.finished = false;
         this.waitingToIdle = false;
@@ -258,6 +262,17 @@ export class GeminiSession {
         this.bridge.browser({ type: "TRANSCRIPT", role: "user", text: this.input });
       }
       if (input.finished) this.finished = true;
+      const draft = this.proposal;
+      if (draft) {
+        const start = draft.turn === this.turn ? draft.replyStart : 0;
+        // Check final-marker-only frames too. A correction must revoke
+        // the button immediately, even if Gemini never calls a tool.
+        const reply = start === undefined ? "" : this.input.slice(start).trim();
+        if (reply && !matchesAffirmative(reply, this.finished)) {
+          this.rejected = draft;
+          this.invalidateProposal();
+        }
+      }
     }
     if (!content?.interrupted) {
       if (content?.outputTranscription?.text) {
@@ -322,7 +337,11 @@ export class GeminiSession {
 
   private endTurn() {
     if (this.proposal) {
-      if (this.proposal.turn !== this.turn && this.proposal.retry?.turn !== this.turn) this.invalidateProposal();
+      // Announcing a background thread update is not a user decision.
+      const hasInputOrTool = this.input.trim() !== "" || this.turnCalls.size > 0;
+      if (hasInputOrTool && this.proposal.turn !== this.turn && this.proposal.retry?.turn !== this.turn) {
+        this.invalidateProposal();
+      }
     } else if (!this.rejected && this.finished && this.input.trim() && !this.consumed) {
       this.blockAffirmativeThrough = -1;
       this.bridge.speech(`gemini-${this.turn}`, this.input);
@@ -361,26 +380,30 @@ export class GeminiSession {
     if (!valid() || this.consumed || (!text && !confirming)) return denied;
 
     if (confirming) {
-      if (!draft || draft.turn === this.turn || args.requestId !== draft.id || (text && !affirmative.test(text))) {
+      if (!draft || draft.turn === this.turn || args.requestId !== draft.id || (text && !matchesAffirmative(text, this.finished))) {
         this.consumed = true;
         this.invalidateProposal();
         return "Not confirmed. Ask the user to state their current request.";
       }
-      if (!this.finished || !text) {
+      const incomplete = !this.finished || !text;
+      const retry = "Not confirmed. The confirmation transcript did not finish. " +
+        "Wait for final speech before retrying, or ask the user to click Confirm or Cancel in Voice Mode.";
+      if (draft.changed) {
+        // A new readback supersedes the previous one, even for an unfinished yes.
+        const readback = this.ask({ ...draft, id, turn: this.turn, changed: false, replyStart: this.input.length, retry: undefined });
+        return incomplete ? retry + " " + readback : readback;
+      }
+      if (incomplete) {
         draft.retry = { turn: this.turn, id };
-        const retry = "Not confirmed. The confirmation transcript did not finish. Wait for final speech before retrying, or ask the user to click Confirm or Cancel in Voice Mode.";
-        if (!draft.changed) return retry;
-        // The previous readback is obsolete even if this yes never finishes.
-        return retry + " " + this.ask({ ...draft, id, turn: this.turn, changed: false });
+        return retry;
       }
       this.consumed = true;
-      if (draft.changed) return this.ask({ ...draft, id, turn: this.turn, changed: false, retry: undefined });
       this.clearProposal();
       name = draft.name;
       text = draft.message;
       args = this.bridge.rewritten ? { text } : { utterances: 1 };
     } else {
-      const strayYes = (draft || this.turn <= this.blockAffirmativeThrough) && affirmative.test(text);
+      const strayYes = (draft || this.turn <= this.blockAffirmativeThrough) && matchesAffirmative(text);
       const previous = draft ?? this.rejected;
       const staleRewrite = this.bridge.rewritten && typeof args.text === "string" && args.text.trim() === previous?.message;
       if (draft) this.invalidateProposal();

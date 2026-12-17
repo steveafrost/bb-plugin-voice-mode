@@ -243,14 +243,113 @@ const complete = (socket: FakeSocket) => socket.content({ turnComplete: true });
 
 describe.each(["verbatim", "rewritten"] as const)("Gemini confirmation (%s)", (messageText) => {
   const start = () => startSession({ messageText });
-  async function propose() {
-    const session = await start();
+  async function propose(status: "idle" | "active" = "idle") {
+    const session = await startSession({ messageText, status });
     say(session.socket, request);
     session.socket.call("ask", "send_to_agent", { text: rewrite });
     await tick(300);
     complete(session.socket);
     return session;
   }
+
+  it.each([
+    ["Go", " ahead"], ["I", " confirm"], ["Yes,", " please"], ["Yes,", " go ahead"], ["Y", "es"],
+    ["Yes p", "lease!"], ["Yes go", " ahead."], ["Confir", "med"], ["I confirm", "ed!"],
+  ])("keeps the proposal across %j + %j until final speech", async (first, last) => {
+    const session = await propose();
+    const { socket, harness } = session;
+    const original = prompt(session);
+    say(socket, first);
+    expect(prompt(session)).toEqual(original);
+    socket.confirm("ask");
+    await tick(50);
+    expect(harness.sdk.callsTo("threads.send")).toEqual([]);
+    say(socket, last, true);
+    await tick();
+    expect(prompt(session)).toBeNull();
+    expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
+    expect(harness.sdk.callsTo("threads.send")[0]?.[0]).toMatchObject({ input: [{ text: original.message }] });
+  });
+
+  it.each(["correction", "final marker"])("clears a partial Yes, immediately on %s", async (reason) => {
+    const session = await propose();
+    const { socket, harness } = session;
+    const { id } = prompt(session);
+    say(socket, "Yes,");
+    expect(prompt(session).id).toBe(id);
+    if (reason === "correction") say(socket, " but wait for review");
+    else socket.content({ inputTranscription: { finished: true } });
+    expect(prompt(session)).toBeNull();
+    await click(session, "CONFIRM", id);
+    socket.confirm("ask");
+    await tick(1500);
+    expect(harness.sdk.callsTo("threads.send")).toEqual([]);
+  });
+
+  it("keeps an unfinished prefix through the tool deadline without approving it", async () => {
+    const session = await propose();
+    const { socket, harness } = session;
+    const { id } = prompt(session);
+    socket.confirm("ask");
+    say(socket, "Go");
+    await tick(1500);
+    expect(socket.result("confirm")).toMatch(/did not finish/);
+    expect(prompt(session).id).toBe(id);
+    expect(harness.sdk.callsTo("threads.send")).toEqual([]);
+    say(socket, " ahead", true);
+    socket.confirm("ask", "retry");
+    await tick();
+    expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
+  });
+
+  it.each(["no, cancel that", "yes"])("keeps %j separate from the revised request during readback", async (reply) => {
+    const session = await start();
+    const { socket, harness } = session;
+    say(socket, request);
+    socket.call("ask", "send_to_agent", { text: rewrite });
+    await tick(350);
+    say(socket, suffix);
+    complete(socket);
+    say(socket, "yes", true);
+    socket.confirm("ask");
+    await tick();
+    const revised = prompt(session);
+    expect(revised).toMatchObject({ heard: request + suffix, message: request + suffix });
+    say(socket, reply, true);
+    expect(prompt(session)).toEqual(reply === "yes" ? revised : null);
+    expect(harness.sdk.callsTo("threads.send")).toEqual([]);
+    await click(session, "CONFIRM", revised.id);
+    await tick();
+    const sends = harness.sdk.callsTo("threads.send");
+    expect(sends).toHaveLength(reply === "yes" ? 1 : 0);
+    if (reply === "yes") expect(sends[0]?.[0]).toMatchObject({ input: [{ text: request + suffix }] });
+  });
+
+  it("keeps the same confirmation through an unrelated thread update", async () => {
+    const session = await propose("active");
+    const { socket, harness } = session;
+    const original = prompt(session);
+    await harness.emitThreadEvent("thread.idle", { thread: thread("idle"), lastAssistantText: "Earlier task finished." });
+    await tick(100);
+    expect(socket.sent.at(-1)?.clientContent?.turns[0].parts[0].text).toMatch(/\[bb update\].*Earlier task finished/s);
+    socket.content({ outputTranscription: { text: "The earlier task finished." } });
+    complete(socket);
+    expect(prompt(session)).toEqual(original);
+    await click(session, "CONFIRM", original.id);
+    await tick();
+    expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
+  });
+
+  it.each(["speech", "tool"])("expires a proposal on a %s turn without confirmation", async (kind) => {
+    const session = await propose();
+    const { socket, harness } = session;
+    if (kind === "speech") say(socket, "yes", true);
+    else socket.call("other", "get_agent_status");
+    complete(socket);
+    await tick();
+    expect(prompt(session)).toBeNull();
+    expect(harness.sdk.callsTo("threads.send")).toEqual([]);
+  });
 
   it.each([0, 350, 1300, 1450])("never approves a split yes starting %i ms after the tool", async (delay) => {
     const session = await start();

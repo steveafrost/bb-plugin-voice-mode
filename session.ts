@@ -17,11 +17,11 @@ export interface VoiceState {
   muted: boolean;
   caption: string;
   agentStatus: string | null;
-  confirmation?: Confirmation | null;
+  confirmation: Confirmation | null;
   notice?: "send_failed" | "send_to_agent" | "stop_agent" | null;
 }
 
-const OFF: VoiceState = { phase: "off", muted: false, caption: "", agentStatus: null, notice: null };
+const OFF: VoiceState = { phase: "off", muted: false, caption: "", agentStatus: null, confirmation: null, notice: null };
 
 export const isLive = (phase: Phase) => phase === "connecting" || phase === "listening" || phase === "speaking";
 
