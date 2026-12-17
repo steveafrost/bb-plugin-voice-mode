@@ -388,3 +388,17 @@ it("isolates the Gemini picker and drops stale OpenAI overrides on a provider ch
   });
   expect(callsTo("modelSettings.set")[0]?.input).toEqual({ geminiModel: id });
 });
+
+it("never re-adds incompatible Gemini models from a stale catalog or selection", async () => {
+  await render();
+  const ids = ["gemini-live-duplex-1", "gemini-4-live-translate", "gemini-transcribe-live-1", "gemini-4-live"];
+  await answerSelection(0, { ...SELECTION, geminiModel: ids[0] });
+  await act(async () => {
+    for (const call of load(0)) call.resolve({ family: "gemini", models: call.input.scope === "realtime"
+      ? ids.map((id) => ({ id, name: id, vendor: "google", api: "gemini-live" })) : [] });
+  });
+  const picker = container.querySelector<HTMLSelectElement>("#vm-gemini-model")!;
+  expect(Array.from(picker.options, (option) => option.value)).toEqual(["", "gemini-4-live"]);
+  expect(picker.value).toBe("");
+  expect(callsTo("modelSettings.set")).toHaveLength(0);
+});

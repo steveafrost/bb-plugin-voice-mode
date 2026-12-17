@@ -47,8 +47,9 @@ A chat sign-in or a dictation service is not a realtime connection.
   `/v1/live/sessions` for GPT-Live. Default model `gpt-realtime-2`.
 - **Gemini API key** (`gemini-api-key`): only Google's Gemini Live
   `v1beta.GenerativeService.BidiGenerateContent` WebSocket. Default model
-  `gemini-2.5-flash-native-audio-preview-12-2025`. Preview models may change;
-  use **Models** to select another Live model available to your account.
+  `gemini-live-1`. An explicit conversational model such as `gemini-4-live`
+  or `gemini-2.5-flash-native-audio-preview-12-2025` stays selected. Google
+  lists March 31, 2027 as the shutdown date for that preview.
 
 Discovery is not a health check. In Automatic, a failed RPC, invalid connection,
 setup timeout, rejection or disconnect before `READY` advances to the next
@@ -114,8 +115,11 @@ over by themselves the first time this version loads.
 
 A connector publishes a discoverable `realtimeConnection` RPC returning
 `{ protocol, url, headers?, model? }`. Use `wss://` and `openai-realtime`,
-`openai-live` (model required) or `gemini-live`. Use a Gemini Live or native-audio
-model for Gemini. Headers and endpoints are used only for that connector.
+`openai-live` (model required) or `gemini-live`. Gemini requires a conversational
+[Live model](https://ai.google.dev/gemini-api/docs/live-api) that supports
+speech and tools over `BidiGenerateContent`. Duplex (Live Interactions),
+translation and transcription-only models are excluded, even if a catalog
+labels them Live. Headers and endpoints are used only for that connector.
 
 Voice Mode asks for the default connection first, without a model, and only
 requests an override for the protocol it received. A connector may decline

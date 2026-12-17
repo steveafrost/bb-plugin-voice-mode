@@ -5,7 +5,7 @@ import {
   type VoiceModelOption, type VoiceModelSelection, type VoiceSettings,
 } from "./contract";
 import { OPENAI_LIVE_URL, isLiveModel, isOpenAiDelegationModel } from "./live";
-import { DEFAULT_GEMINI_MODEL, SETUP_STEP, isGeminiLiveModel, isGeminiModel } from "./voice-options";
+import { DEFAULT_GEMINI_MODEL, SETUP_STEP, geminiLiveChoice, isGeminiLiveModel, isGeminiModel } from "./voice-options";
 import type { KeyName } from "./key-store";
 
 const GEMINI_HOST = "generativelanguage.googleapis.com";
@@ -110,7 +110,7 @@ export function providers(bb: BbPluginApi, readKey: (name: KeyName) => Promise<s
       const key = await readKey("geminiApiKey");
       if (!key) return null;
       return { protocol: "gemini-live", source, url: GEMINI_URL, headers: { "x-goog-api-key": key },
-        model: picks.geminiModel || DEFAULT_GEMINI_MODEL };
+        model: geminiLiveChoice(picks.geminiModel) || DEFAULT_GEMINI_MODEL };
     }
     if (source === "openai-api-key") {
       const key = await readKey("openaiApiKey");
@@ -133,7 +133,7 @@ export function providers(bb: BbPluginApi, readKey: (name: KeyName) => Promise<s
       throw new Error("Connector changed providers during refresh");
     }
     known.set(pluginId, provider);
-    const override = provider === "gemini" ? picks.geminiModel : picks.realtimeModel;
+    const override = provider === "gemini" ? geminiLiveChoice(picks.geminiModel) : picks.realtimeModel;
     if (override && override !== connection.model) {
       try {
         connection = await request(override);
@@ -157,6 +157,7 @@ export function providers(bb: BbPluginApi, readKey: (name: KeyName) => Promise<s
       if (!response.ok) throw new Error("OpenAI model list unavailable");
       const payload = await response.json() as { data?: Array<{ id: string; created?: number }> };
       const models = (payload.data ?? []).filter(({ id }) => {
+        if (isGeminiModel(id)) return false;
         if (scope === "realtime") return /^gpt-(?:realtime|live)/i.test(id) && !/whisper|translate|transcribe/i.test(id);
         if (scope === "delegation") return isOpenAiDelegationModel(id);
         return /(?:^whisper-|-transcribe(?:$|-)|^gpt-transcribe(?:$|-))/i.test(id) && !/live-transcribe|realtime/i.test(id);

@@ -40,4 +40,6 @@ If none is configured, add an OpenAI or Gemini key under Connection.
 `voice` and `realtimeModel` apply to OpenAI Realtime or GPT-Live;
 `transcribeModel` and `delegationModel` are their respective advanced options.
 Gemini Live uses `geminiVoice`, `geminiModel` and native transcription.
+The direct Gemini key defaults to `gemini-live-1`. Use conversational
+`BidiGenerateContent` models, not duplex, translation or transcription models.
 `widgetStyle`, `messageText` and `prefixMessages` apply across providers.

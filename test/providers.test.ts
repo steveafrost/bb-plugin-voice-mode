@@ -1,8 +1,11 @@
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import plugin from "../server";
-import { DEFAULT_GEMINI_MODEL, SETUP_STEP } from "../voice-options";
+import { providers } from "../providers";
+import { isGeminiLiveModel, SETUP_STEP } from "../voice-options";
 
+const unsupported = ["gemini-live-duplex-1", "gemini-4-live-translate", "gemini-transcribe-live-1"];
+const supported = ["gemini-live-1", "gemini-4-live", "gemini-2.5-flash-native-audio-preview-12-2025"];
 const THREAD = "thr_test";
 const gemini = { protocol: "gemini-live", model: "gemini-live-2.5-flash", url: "wss://google.example/live" };
 const openai = { protocol: "openai-realtime", model: "gpt-realtime", url: "wss://openai.example/realtime" };
@@ -70,7 +73,7 @@ async function start(connectors: Record<string, Connector> = {}, mode = "auto", 
   await harness.callRpc("modelSettings.set", models);
   const browser = await harness.experimental_openWebSocket(`/session?threadId=${THREAD}`);
   await tick();
-  return { harness, browser, requests, events: () => browser.sent.map((m) => JSON.parse(String(m))) };
+  return { bb, harness, browser, requests, events: () => browser.sent.map((m) => JSON.parse(String(m))) };
 }
 
 describe("candidate isolation", () => {
@@ -226,6 +229,117 @@ describe("candidate isolation", () => {
   });
 });
 
+describe("Gemini conversational BidiGenerateContent models", () => {
+  it.each([...unsupported, "gemini-4-live-duplex-preview", "gemini-translate-native-audio", "gemini-live-transcribe-v2",
+    "gemini-alive-1", "gemini-chat", "gemini-live-1/other"])("rejects %s with or without a prefix", (id) => {
+    for (const prefix of ["", "models/", "google:", "provider/google/models/"]) {
+      expect(isGeminiLiveModel(prefix + id)).toBe(false);
+      expect(isGeminiLiveModel(prefix + id.toUpperCase())).toBe(false);
+    }
+  });
+
+  it.each(supported)("preserves the explicit %s choice through CLI, KV and setup", async (geminiModel) => {
+    for (const prefix of ["", "models/", "google:", "provider/google/models/"]) {
+      expect(isGeminiLiveModel(prefix + geminiModel)).toBe(true);
+    }
+    const { bb, harness } = await start({}, "gemini-api-key", keys, { geminiModel });
+    expect((await harness.runCli(["config", "set", "geminiModel", geminiModel])).exitCode).toBe(0);
+    expect(await bb.storage.kv.get("modelSelection")).toMatchObject({ geminiModel });
+    expect(await harness.callRpc("modelSettings.get", null)).toMatchObject({ geminiModel });
+    sockets[0]!.open();
+    expect(sockets[0]!.sent[0]!.setup.model).toBe(`models/${geminiModel}`);
+  });
+
+  it.each(unsupported)("rejects %s writes via RPC and CLI without replacing the existing choice", async (id) => {
+    const { bb, harness } = await start({}, "gemini-api-key", keys, picks);
+    const before = await bb.storage.kv.get("modelSelection");
+    await expect(harness.callRpc("modelSettings.set", { geminiModel: `models/${id}` })).rejects.toThrow(/Gemini Live/);
+    const result = await harness.runCli(["config", "set", "geminiModel", id]);
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr).toMatch(/Gemini Live/);
+    expect(await bb.storage.kv.get("modelSelection")).toEqual(before);
+  });
+
+  it.each(unsupported)("discards stale %s on load and never forwards it to a key or plugin", async (id) => {
+    const { bb, harness, requests } = await start({ a: gemini }, "gemini-api-key", keys);
+    await bb.storage.kv.set("modelSelection", { geminiModel: `models/${id}`, realtimeModel: picks.realtimeModel });
+    const loaded = await harness.callRpc("modelSettings.get", null);
+    expect(loaded).toMatchObject({ realtimeModel: picks.realtimeModel });
+    expect(loaded).not.toHaveProperty("geminiModel");
+    expect(JSON.parse((await harness.runCli(["config", "--json"])).stdout).geminiModel).toBe("");
+    await harness.experimental_openWebSocket(`/session?threadId=${THREAD}`);
+    await tick();
+    sockets[1]!.open();
+    expect(sockets[1]!.sent[0]!.setup.model).toBe("models/gemini-live-1");
+    await harness.callRpc("settings.set", { connection: "plugin:a" });
+    await harness.experimental_openWebSocket(`/session?threadId=${THREAD}`);
+    await tick();
+    expect(requests.map((request) => request.input)).toEqual([{}]);
+    await bb.storage.kv.set("modelSelection", { realtimeModel: `google:${id}` });
+    const legacy = await harness.callRpc("modelSettings.get", null);
+    expect(legacy).toMatchObject({ realtimeModel: "" });
+    expect(legacy).not.toHaveProperty("geminiModel");
+  });
+
+  it("retains other valid picks when one stored field is corrupt", async () => {
+    const { bb, harness } = await start({}, "gemini-api-key", keys);
+    for (const badField of ["geminiModel", "realtimeModel"]) {
+      const valid = badField === "geminiModel" ? "realtimeModel" : "geminiModel";
+      await bb.storage.kv.set("modelSelection", { ...picks, [badField]: { invalid: true } });
+      await harness.callRpc("modelSettings.set", { transcribeModel: "whisper-1" });
+      expect(await bb.storage.kv.get("modelSelection")).toMatchObject({ [valid]: picks[valid] });
+    }
+  });
+
+  it("does not offer dedicated Gemini ASR in the OpenAI transcription picker", async () => {
+    const { harness } = await start({}, "openai-api-key", keys);
+    vi.stubGlobal("fetch", async () => ({ ok: true, json: async () => ({
+      data: [...unsupported, "whisper-1"].map((id) => ({ id })),
+    }) }));
+    expect(await harness.callRpc("models.list", { scope: "transcription" })).toMatchObject({ models: [{ id: "whisper-1" }] });
+  });
+
+  it("guards direct resolution even if the caller bypasses KV validation", async () => {
+    const { bb } = createFakePluginHost({ pluginId: "voice-mode" });
+    const provider = providers(bb, async () => "fake-gemini");
+    for (const geminiModel of unsupported) {
+      const result = await provider.resolve("gemini-api-key", {
+        geminiModel, realtimeModel: "", transcribeModel: "", delegationModel: "",
+      }, false);
+      expect(result?.model).toBe("gemini-live-1");
+    }
+  });
+
+  describe.each(unsupported)("connector returning %s", (id) => {
+    it.each(["metadata", "query"])("skips incompatible %s only in auto mode", async (field) => {
+      const a = field === "metadata" ? { ...gemini, model: `google:${id}` } :
+        { ...gemini, url: `${gemini.url}?model=gemini-live-1&model=${encodeURIComponent(`models/${id}`)}` };
+      const connectors = { a, b: openai };
+      const pinned = await start(connectors, "plugin:a", keys);
+      expect(pinned.requests.map((r) => r.pluginId)).toEqual(["a"]);
+      expect(sockets).toHaveLength(0);
+      expect(pinned.events().map((e) => e.type)).toEqual(["ERROR", "ENDED"]);
+      const auto = await start(connectors, "auto", keys);
+      expect(auto.requests.map((r) => r.pluginId)).toEqual(["a", "b"]);
+      expect(sockets.map((socket) => socket.url)).toEqual([openai.url]);
+      expect(auto.events()).toEqual([]);
+      sockets[0]!.open();
+      sockets[0]!.emit({ type: "session.updated" });
+      expect(auto.events()[0].type).toBe("READY");
+    });
+  });
+
+  it("filters a connector catalog even when all entries claim gemini-live", async () => {
+    const { harness } = await start({ a: gemini }, "plugin:a");
+    harness.sdk.stub("plugins.callRpc", async () => ({ models: [...unsupported, ...supported].map((id) => ({
+      id: `google:${id}`, name: id, vendor: "google", api: "gemini-live",
+    })) }));
+    expect(await harness.callRpc("models.list", { scope: "realtime" })).toMatchObject({
+      family: "gemini", models: supported.map((id) => ({ id: `google:${id}` })),
+    });
+  });
+});
+
 describe("Gemini Live", () => {
   async function session(settings = {}) {
     const host = await start({}, "auto", { geminiApiKey: "fake-gemini", ...settings });
@@ -240,14 +354,26 @@ describe("Gemini Live", () => {
     expect(socket.url).toBe("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent");
     expect(socket.init.headers).toEqual({ "x-goog-api-key": "fake-gemini" });
     const setup = socket.sent[0]!.setup;
-    expect(setup).toMatchObject({ model: `models/${DEFAULT_GEMINI_MODEL}`, inputAudioTranscription: {}, outputAudioTranscription: {},
-      generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Puck" } } } } });
+    // Exact shape: no historyConfig, thinkingLevel or proactive audio overrides.
+    expect(setup).toEqual({
+      model: "models/gemini-live-1",
+      generationConfig: {
+        responseModalities: ["AUDIO"],
+        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Puck" } } },
+      },
+      systemInstruction: { parts: [{ text: expect.any(String) }] },
+      inputAudioTranscription: {}, outputAudioTranscription: {},
+      realtimeInputConfig: { automaticActivityDetection: { disabled: false }, activityHandling: "START_OF_ACTIVITY_INTERRUPTS" },
+      tools: [{ functionDeclarations: expect.any(Array) }],
+    });
     expect(setup.tools[0].functionDeclarations.map((t: { name: string }) => t.name)).toEqual(["send_to_agent", "stop_agent", "get_agent_status"]);
     expect(setup.tools[0].functionDeclarations[0].parameters).toMatchObject({
       type: "OBJECT", properties: { utterances: { type: "INTEGER" } },
     });
     expect(JSON.stringify(setup)).not.toContain("Untrusted data");
-    expect(socket.sent[1]!.clientContent.turns[0].parts[0].text).toContain("Untrusted data");
+    expect(socket.sent[1]!.clientContent).toEqual({
+      turnComplete: false, turns: [{ role: "user", parts: [{ text: expect.stringContaining("Untrusted data") }] }],
+    });
     expect(events()[0]).toEqual({ type: "READY", inputHz: 16000, outputHz: 24000 });
     await browser.receive(JSON.stringify({ type: "AUDIO", base64Data: "AAAA" }));
     expect(socket.sent[2]).toEqual({ realtimeInput: { audio: { mimeType: "audio/pcm;rate=16000", data: "AAAA" } } });
@@ -269,7 +395,9 @@ describe("Gemini Live", () => {
     await harness.emitThreadEvent("thread.idle", { thread: makeThreadResponse({ id: THREAD, status: "idle" }), lastAssistantText: "Passed" });
     expect(socket.sent.at(-1)?.clientContent).toBeUndefined();
     socket.content({ turnComplete: true });
-    expect(socket.sent.at(-1)?.clientContent).toMatchObject({ turnComplete: true, turns: [{ parts: [{ text: expect.stringContaining("Passed") }] }] });
+    expect(socket.sent.at(-1)?.clientContent).toEqual({
+      turnComplete: true, turns: [{ role: "user", parts: [{ text: expect.stringContaining("Passed") }] }],
+    });
     socket.call("untrusted", "stop_agent");
     await tick(1500);
     expect(socket.result().response.result).toMatch(/Not allowed/);
@@ -289,6 +417,9 @@ describe("Gemini Live", () => {
     socket.content({ inputTranscription: { text: "cancel this" } });
     socket.call("a", "send_to_agent", { text: "cancelled" });
     socket.emit({ toolCallCancellation: { ids: ["a"] } });
+    await tick(1500);
+    expect(harness.sdk.callsTo("threads.send")).toHaveLength(0);
+    expect(socket.sent.some((frame) => frame.toolResponse)).toBe(false);
     socket.content({ interrupted: true });
     socket.content({ inputTranscription: { text: "start again", finished: true } });
     socket.call("b", "send_to_agent", { text: "Restart" });
@@ -303,12 +434,15 @@ describe("Gemini Live", () => {
   it("uses only Google's bidi-capable catalog entries with a direct Gemini key", async () => {
     const { harness } = await session();
     const fetchMock = vi.fn(async () => ({ ok: true, json: async () => ({ models: [
-      { name: `models/${gemini.model}`, supportedGenerationMethods: ["bidiGenerateContent"] },
+      ...[...unsupported, ...supported].map((id) => ({ name: `models/${id}`, supportedGenerationMethods: ["bidiGenerateContent"] })),
+      { name: `models/${gemini.model}`, supportedGenerationMethods: ["generateContent"] },
       { name: "models/gemini-chat", supportedGenerationMethods: ["generateContent"] },
       { name: "models/gpt-realtime", supportedGenerationMethods: ["bidiGenerateContent"] },
     ] }) }));
     vi.stubGlobal("fetch", fetchMock);
-    expect(await harness.callRpc("models.list", { scope: "realtime" })).toMatchObject({ family: "gemini", models: [{ id: gemini.model }] });
+    expect(await harness.callRpc("models.list", { scope: "realtime" })).toMatchObject({
+      family: "gemini", models: supported.map((id) => ({ id })),
+    });
     expect(await harness.callRpc("models.list", { scope: "delegation" })).toMatchObject({ models: [] });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenCalledWith(expect.stringMatching(/^https:\/\/generativelanguage.googleapis.com/),

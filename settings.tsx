@@ -9,7 +9,7 @@
 import { type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { type PluginSettingsSectionProps, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { ConnectionPluginList, MULTIPLE_PLUGINS_NOTE } from "./connection-plugins";
-import { GEMINI_VOICES, SETUP_STEP, isGeminiModel } from "./voice-options";
+import { GEMINI_VOICES, SETUP_STEP, geminiLiveChoice, isGeminiLiveModel, isGeminiModel } from "./voice-options";
 import type {
   VoiceModelOption,
   VoiceModelSelection,
@@ -1003,7 +1003,7 @@ export function VoiceModeModelSettings(_props: PluginSettingsSectionProps) {
     if (advancedCalledFor) setAdvancedPinned(null);
   }, [advancedCalledFor]);
   const advancedOpen = advancedPinned ?? advancedCalledFor;
-  const geminiModels = realtimeCatalog.models.filter((m) => isGeminiModel(m.id));
+  const geminiModels = realtimeCatalog.models.filter((m) => isGeminiLiveModel(m.id));
   const openaiModels = realtimeCatalog.models.filter((m) => !isGeminiModel(m.id));
   if (needsSetup) return <Card><Message>Model choices appear after setup.</Message></Card>;
 
@@ -1032,7 +1032,7 @@ export function VoiceModeModelSettings(_props: PluginSettingsSectionProps) {
 
       {geminiOnly || geminiModels.length ? (
         <VoiceModelSelectRow id="vm-gemini-model" label="Gemini Live model"
-          description="Uses Gemini’s built-in transcription." value={current.geminiModel ?? ""}
+          description="Uses Gemini’s built-in transcription." value={geminiLiveChoice(current.geminiModel)}
           catalog={{ ...realtimeCatalog, models: geminiModels }} loading={loading} disabled={locked}
           emptyOptionLabel="Connection default" onChange={(geminiModel) => void save({ geminiModel })} />
       ) : null}

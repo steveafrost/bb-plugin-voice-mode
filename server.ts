@@ -31,7 +31,7 @@
 import { GEMINI_INPUT_HZ, GeminiSession, geminiAudio, geminiSetup, geminiText } from "./gemini";
 import { KEY_NAMES, keyStore } from "./key-store";
 import { bounded, candidates, providers, type Connection, type Candidate } from "./providers";
-import { GEMINI_VOICES, SETUP_STEP, isGeminiLiveModel, isGeminiModel } from "./voice-options";
+import { DEFAULT_GEMINI_MODEL, GEMINI_VOICES, SETUP_STEP, geminiLiveChoice, isGeminiLiveModel, isGeminiModel } from "./voice-options";
 import {
   PluginCliError,
   cliCommand,
@@ -51,7 +51,6 @@ import {
   SETTINGS_CHANNEL,
   VOICES,
   ConnectionMode,
-  VoiceModelSelectionSchema,
   VoiceSettingsSchema,
   WIDGET_STYLES,
   voiceModeRpcContract,
@@ -429,18 +428,23 @@ export default async function plugin(bb: BbPluginApi) {
   bb.events.on("interaction.pending", ({ thread }) => each(thread.id, (w) => w.pending()));
 
   async function loadStoredModelSelection(): Promise<VoiceModelSelection> {
-    const stored = await bb.storage.kv.get<unknown>(MODEL_KV_KEY);
-    const parsed = VoiceModelSelectionSchema.partial().safeParse(stored);
-    if (!parsed.success) return { realtimeModel: "", transcribeModel: "", delegationModel: "" };
-    const openai = (raw = "") => isGeminiModel(raw.trim()) ? "" : raw.trim();
+    // Validate each field independently: one corrupt value must not reset
+    // another provider's explicit choice on the next settings write.
+    const stored = await bb.storage.kv.get<Partial<Record<keyof VoiceModelSelection, unknown>>>(MODEL_KV_KEY);
+    const read = (key: keyof VoiceModelSelection) => {
+      const raw = stored?.[key];
+      return typeof raw === "string" ? raw.trim() : "";
+    };
+    const openai = (id: string) => isGeminiModel(id) ? "" : id;
     // A legacy single picker may already contain a Gemini id. Never apply
     // it to OpenAI, even on an automatic fallback or a host upgrade.
-    const geminiModel = (parsed.data.geminiModel || parsed.data.realtimeModel || "").trim();
+    const realtimeModel = read("realtimeModel");
+    const geminiModel = geminiLiveChoice(read("geminiModel")) || geminiLiveChoice(realtimeModel);
     return {
-      realtimeModel: openai(parsed.data.realtimeModel),
-      ...(isGeminiLiveModel(geminiModel) ? { geminiModel } : {}),
-      transcribeModel: openai(parsed.data.transcribeModel),
-      delegationModel: openai(parsed.data.delegationModel),
+      realtimeModel: openai(realtimeModel),
+      ...(geminiModel ? { geminiModel } : {}),
+      transcribeModel: openai(read("transcribeModel")),
+      delegationModel: openai(read("delegationModel")),
     };
   }
 
@@ -463,12 +467,15 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function updateModels(patch: Partial<VoiceModelSelection>): Promise<VoiceModelSelection> {
     const current = await loadStoredModelSelection();
-    if (patch.geminiModel?.trim() && !isGeminiLiveModel(patch.geminiModel.trim())) throw new Error("Choose a Gemini Live model.");
+    const geminiModel = patch.geminiModel?.trim();
+    if (geminiModel && !isGeminiLiveModel(geminiModel)) {
+      throw new PluginCliError(`Choose a conversational Gemini Live model, such as ${DEFAULT_GEMINI_MODEL}.`, { code: "invalid_value" });
+    }
     if ([patch.realtimeModel, patch.transcribeModel, patch.delegationModel].some((id) => id && isGeminiModel(id.trim()))) {
       throw new Error("Use geminiModel for Gemini Live models.");
     }
     const next: VoiceModelSelection = {
-      geminiModel: patch.geminiModel?.trim() ?? current.geminiModel,
+      geminiModel: geminiModel ?? current.geminiModel,
       realtimeModel: patch.realtimeModel !== undefined ? patch.realtimeModel.trim() : current.realtimeModel,
       transcribeModel: patch.transcribeModel !== undefined ? patch.transcribeModel.trim() : current.transcribeModel,
       delegationModel: patch.delegationModel !== undefined ? patch.delegationModel.trim() : current.delegationModel,
