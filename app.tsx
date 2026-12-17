@@ -22,7 +22,8 @@ import {
   useRealtime,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
-import { isLive, sessionFor, stopAllSessions, subscribeAll, undockedSession, type Phase, type VoiceSession } from "./session";
+import { isLive, sessionFor, stopAllSessions, subscribeAll, undockedSession, type Phase, type VoiceSession, type VoiceState } from "./session";
+import { SETUP_STEP } from "./voice-options";
 import { composerCanStart } from "./compact-hosts";
 import type { VoiceSettings, voiceModeRpcContract } from "./contract";
 import { MIC_BUTTON_SELECTOR, afterNextPaint, compactComposerForms } from "./dom";
@@ -44,6 +45,17 @@ const LABELS: Record<Phase, string> = {
   speaking: "Speaking",
   error: "Voice mode error",
 };
+
+function voiceLabel({ phase, muted, caption, agentStatus: agent, notice }: VoiceState) {
+  if (phase === "error") return caption === SETUP_STEP ? "Add a key in Voice Mode settings" : caption || "Voice error";
+  if (notice === "send_failed") return "Send failed. Try again";
+  if (agent === "waiting for you") return "Answer in bb";
+  if (agent === "error") return "Agent failed";
+  if (muted) return "Muted";
+  if (notice === "send_to_agent") return "Sent to agent";
+  if (notice === "stop_agent") return "Stopped the agent";
+  return LABELS[phase];
+}
 
 const cn = (...classes: (string | false | null | undefined)[]) => classes.filter(Boolean).join(" ");
 
@@ -255,7 +267,8 @@ function VoicePill({
   // While sliding closed, keep showing what the pill showed last.
   const lastShown = useRef(state);
   if (state.phase !== "off") lastShown.current = state;
-  const { phase, muted, caption, agentStatus } = closing && state.phase === "off" ? lastShown.current : state;
+  const shown = closing && state.phase === "off" ? lastShown.current : state;
+  const { phase, muted, caption, agentStatus } = shown;
   const pill = useRef<HTMLDivElement>(null);
   useSlidingWidth(pill, session, state.phase !== "off");
   useSlideClosed(pill, session, closing && state.phase === "off", toStart, onClosed);
@@ -264,7 +277,7 @@ function VoicePill({
   const micActive = phase === "listening" || phase === "speaking";
   // Errors are usually setup problems (no key, no connection plugin), so say
   // what went wrong in the pill rather than only in a tooltip.
-  const status = phase === "error" ? caption || "Voice error" : muted && micActive ? "Muted" : LABELS[phase];
+  const status = voiceLabel(shown);
   const detail = [agentStatus ? `Agent: ${agentStatus}` : "", caption].filter(Boolean).join("\n");
 
   return (
@@ -688,13 +701,14 @@ function FloatingPill({
   /** The user's widget style; compact when false. */
   detailed: boolean;
 }) {
-  const { phase, muted, caption, agentStatus } = useVoiceState(session);
+  const state = useVoiceState(session);
+  const { phase, muted, caption, agentStatus } = state;
   const navigate = useBbNavigate();
   const micActive = phase === "listening" || phase === "speaking";
   // A session that fails while its thread is off screen says why here (the
   // session clears the error itself after a few seconds).
   const failed = phase === "error";
-  const status = failed ? caption || "Voice error" : muted && micActive ? "Muted" : LABELS[phase];
+  const status = voiceLabel(state);
   const detail = [agentStatus ? `Agent: ${agentStatus}` : "", caption].filter(Boolean).join("\n");
   const statusRow = (
     <span role="status" aria-live="polite" className="inline-flex min-w-0 items-center gap-2">

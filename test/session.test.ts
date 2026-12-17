@@ -204,7 +204,7 @@ it("includes the close reason when the websocket closes before READY", async () 
   await close(1008, "Forbidden");
   expect(session.getState()).toMatchObject({
     phase: "error",
-    caption: "Could not reach the Voice Mode backend (Forbidden)",
+    caption: "Could not reach the Voice Mode backend (code 1008: Forbidden)",
   });
 });
 
@@ -241,14 +241,14 @@ it("stays off when server sends ENDED before READY", async () => {
   expect(session.getState()).toMatchObject({ phase: "off", caption: "" });
 });
 
-it("does not overwrite ws.onerror caption when ws.onclose follows immediately", async () => {
+it("reports the close code when ws.onclose follows ws.onerror immediately", async () => {
   const { session, browser } = await connect();
   browser.onerror();
   browser.onclose({ code: 1006, reason: "" });
   await flush();
   expect(session.getState()).toMatchObject({
     phase: "error",
-    caption: "Could not reach the Voice Mode backend",
+    caption: "Could not reach the Voice Mode backend (code 1006)",
   });
 });
 
@@ -256,4 +256,18 @@ it("ends cleanly when the websocket closes after READY", async () => {
   const { session, close } = await start();
   await close(1000, "");
   expect(session.getState()).toMatchObject({ phase: "off", caption: "" });
+});
+
+it("starts the Gemini mic at 16 kHz only after READY and interrupts on server barge-in", async () => {
+  const { session, receive, say } = await connect();
+  expect(audio.startMic).not.toHaveBeenCalled();
+  await receive({ type: "READY", inputHz: 16000, outputHz: 24000 });
+  expect(audio.startMic).toHaveBeenCalledWith(16000, expect.any(Function), expect.any(Function));
+  await receive({ type: "AUDIO", base64Data: "AAAA" });
+  audio.player!.hasQueuedSpeech = true;
+  for (let i = 0; i < 3; i++) say(0.1);
+  expect(audio.interrupt).toHaveBeenCalledTimes(1);
+  await receive({ type: "INTERRUPTION" });
+  expect(audio.interrupt).toHaveBeenCalledTimes(2);
+  await session.stop();
 });

@@ -101,6 +101,8 @@ describe("startup migration on a host with a plugin directory", () => {
     expect(statSync(keyFile()).mode & 0o777).toBe(0o600);
     expect(await harness.callRpc("settings.get", null)).toEqual({
       ...plain,
+      family: "openai",
+      hasGeminiApiKey: false,
       hasOpenaiApiKey: true,
       secretStorageMode: "file",
       detectedPlugins: [],
@@ -140,6 +142,7 @@ describe("startup migration on a host with a plugin directory", () => {
     const first = await modernHost(LEGACY);
     expect(descriptors(first.harness)).toEqual([
       "connection",
+      "geminiApiKey",
       "messageText",
       "model",
       "openaiApiKey",
@@ -227,6 +230,8 @@ describe("a host without a plugin directory", () => {
     expect(await kvDump(bb)).not.toContain("sk-");
     expect(await harness.callRpc("settings.get", null)).toEqual({
       ...plain,
+      family: "openai",
+      hasGeminiApiKey: false,
       hasOpenaiApiKey: true,
       secretStorageMode: "legacy-settings",
       detectedPlugins: [],
@@ -237,7 +242,7 @@ describe("a host without a plugin directory", () => {
   it("declares only the key on the next load", async () => {
     const first = await legacyHost(LEGACY);
     const second = await first.harness.lifecycle.reload(plugin);
-    expect(descriptors(second.harness)).toEqual(["openaiApiKey"]);
+    expect(descriptors(second.harness)).toEqual(["geminiApiKey", "openaiApiKey"]);
     expect(await second.harness.callRpc("settings.get", null)).toMatchObject({ voice: "cedar", hasOpenaiApiKey: true });
     await second.harness.setSettings({ openaiApiKey: null });
     expect(await second.harness.callRpc("settings.get", null)).toMatchObject({ hasOpenaiApiKey: false });
@@ -256,7 +261,7 @@ describe("a host without a plugin directory", () => {
     const first = await legacyHost(LEGACY);
     const second = await first.harness.lifecycle.reload(plugin);
     const upgraded = await second.harness.lifecycle.reload(modernPlugin);
-    expect(descriptors(upgraded.harness)).toEqual(["openaiApiKey"]);
+    expect(descriptors(upgraded.harness)).toEqual(["geminiApiKey", "openaiApiKey"]);
     expect(readFileSync(keyFile(), "utf8")).toBe(SECRET);
     expect(await upgraded.harness.callRpc("settings.get", null)).toMatchObject({
       hasOpenaiApiKey: true,
@@ -369,6 +374,9 @@ describe("bb voice-mode config", () => {
       delegationModel: "",
       openaiApiKey: "set",
       connectionPlugins: ["proxy-ai"],
+      geminiVoice: "Kore",
+      geminiApiKey: "not set",
+      geminiModel: "",
     });
     const text = await run(harness, "config");
     expect(text.exitCode).toBe(0);
@@ -492,5 +500,74 @@ describe("sessions read the moved settings", () => {
       globalThis.fetch = original;
     }
     expect(fetched).toEqual([`Bearer ${SECRET}`]);
+  });
+});
+
+describe("Gemini keys and connection settings", () => {
+  const geminiFile = () => join(directory, "gemini-api-key");
+  const fake = "synthetic-gemini-key";
+  it("migrates pre-0.52 secret settings independently, including after an earlier OpenAI migration", async () => {
+    const { bb, harness } = await legacyHost();
+    expect(harness.registrations.settingsDescriptors.geminiApiKey).toMatchObject({ secret: true });
+    const saved = await harness.runCli(["config", "set", "geminiApiKey", "--value", fake]);
+    expect(saved).toMatchObject({ exitCode: 0, stdout: "Saved the Gemini API key.\n" });
+    expect(await harness.callRpc("settings.get", null)).toMatchObject({ hasGeminiApiKey: true, secretStorageMode: "legacy-settings" });
+    expect(await kvDump(bb)).not.toContain(fake);
+    await bb.storage.kv.set("voiceSettings:secret-in-file", true);
+    const upgraded = await harness.lifecycle.reload(modernPlugin);
+    expect(readFileSync(geminiFile(), "utf8")).toBe(fake);
+    expect(statSync(geminiFile()).mode & 0o777).toBe(0o600);
+    const next = await upgraded.harness.lifecycle.reload(modernPlugin);
+    expect(descriptors(next.harness)).toEqual([]);
+    expect(await next.harness.callRpc("settings.get", null)).toMatchObject({ hasGeminiApiKey: true, hasOpenaiApiKey: false });
+    const probe = await next.harness.lifecycle.reload(async (host) => {
+      const legacy = host.settings.define({ geminiApiKey: { type: "string", label: "Gemini API key", secret: true } });
+      expect((await legacy.get()).geminiApiKey).toBeUndefined();
+    });
+    await probe.harness.lifecycle.dispose();
+  });
+
+  it("sets, replaces and removes only the Gemini key via RPC and CLI without exposing values", async () => {
+    const { bb, harness } = await modernHost(LEGACY);
+    expect(await harness.callRpc("geminiApiKey.set", { apiKey: `  ${fake}  ` })).toEqual({ hasGeminiApiKey: true });
+    expect(readFileSync(geminiFile(), "utf8")).toBe(fake);
+    expect(statSync(geminiFile()).mode & 0o777).toBe(0o600);
+    const output = await harness.runCli(["config", "set", "geminiApiKey", "--value", `${fake}-new`, "--json"]);
+    expect(JSON.parse(output.stdout)).toMatchObject({ geminiApiKey: "set", openaiApiKey: "set" });
+    expect(readFileSync(geminiFile(), "utf8")).toBe(`${fake}-new`);
+    expect(JSON.stringify([output, await harness.callRpc("settings.get", null), await harness.runCli(["config"]),
+      await kvDump(bb), harness.realtimeSignals, harness.logEntries])).not.toContain(fake);
+    await harness.runCli(["config", "unset", "geminiApiKey"]);
+    expect(existsSync(geminiFile())).toBe(false);
+    expect(readFileSync(keyFile(), "utf8")).toBe(SECRET);
+  });
+
+  it("keeps concurrent provider picks and safely splits a pre-existing single Gemini selection", async () => {
+    const { bb, harness } = await modernHost();
+    await bb.storage.kv.set("modelSelection", { realtimeModel: " models/gemini-live-2.5-flash " });
+    expect(await harness.callRpc("modelSettings.get", null)).toMatchObject({
+      realtimeModel: "", geminiModel: "models/gemini-live-2.5-flash",
+    });
+    const picks = { realtimeModel: "gpt-realtime", geminiModel: "gemini-3.1-flash-live-preview" };
+    await Promise.all(Object.entries(picks).map(([key, value]) => harness.callRpc("modelSettings.set", { [key]: value })));
+    expect(await harness.callRpc("modelSettings.get", null)).toMatchObject(picks);
+  });
+
+  it("retains an unavailable pin, independent voices and models across reload", async () => {
+    const { harness } = await modernHost();
+    const settings = { connection: "plugin:voice@company", voice: "ash", geminiVoice: "Puck",
+      realtimeModel: "gpt-realtime", geminiModel: "gemini-3.1-flash-live-preview" };
+    for (const [name, value] of Object.entries(settings)) {
+      expect((await harness.runCli(["config", "set", name, value])).exitCode).toBe(0);
+    }
+    const next = await harness.lifecycle.reload(modernPlugin);
+    expect(JSON.parse((await next.harness.runCli(["config", "--json"])).stdout)).toMatchObject({
+      ...settings, nextStep: "Enable voice@company in bb settings.",
+    });
+    await next.harness.runCli(["config", "unset", "geminiVoice"]);
+    await next.harness.runCli(["config", "unset", "geminiModel"]);
+    expect(JSON.parse((await next.harness.runCli(["config", "--json"])).stdout)).toMatchObject({
+      ...settings, geminiVoice: "Kore", geminiModel: "",
+    });
   });
 });

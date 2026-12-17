@@ -249,7 +249,7 @@ describe("connection", () => {
       connectionError: new Error("Missing proxy token"),
     });
     expect(FakeUpstream.last).toBeNull();
-    expect(toBrowser()[0]).toMatchObject({ type: "ERROR", message: expect.stringMatching(/OpenAI API key/) });
+    expect(toBrowser()[0]).toMatchObject({ type: "ERROR", message: expect.stringMatching(/Check the voice connector/) });
   });
 
   it.each([false, true])("never falls back to a configured API key in plugin mode (installed: %s)", async (installed) => {
@@ -261,7 +261,7 @@ describe("connection", () => {
     expect(FakeUpstream.last).toBeNull();
     expect(toBrowser()[0]).toMatchObject({
       type: "ERROR",
-      message: expect.stringMatching(installed ? /Missing proxy token/ : /No realtime connection plugin/),
+      message: expect.stringMatching(installed ? /Check the voice connector/ : /Enable a realtime connection plugin/),
     });
   });
 
@@ -359,7 +359,7 @@ describe("connection", () => {
     expect(connectionCall?.[0]).toMatchObject({ method: "realtimeConnection" });
     expect((connectionCall?.[0] as { input: unknown }).input).toEqual({});
     const picked = await startSession({ connectionPlugin: true, realtimeModel: "live-realtime-model" });
-    expect(picked.harness.sdk.callsTo("plugins.callRpc")[0]?.[0]).toMatchObject({
+    expect(picked.harness.sdk.callsTo("plugins.callRpc")[1]?.[0]).toMatchObject({
       pluginId: CONNECTION_PLUGIN,
       method: "realtimeConnection",
       input: { model: "live-realtime-model" },
@@ -367,7 +367,7 @@ describe("connection", () => {
   });
 
   it.each(["rpc", "zod"] as const)(
-    "retries once without model after a strict provider's %s input error",
+    "keeps the default connection after a strict provider's %s input error",
     async (strictConnectionInput) => {
       const { harness } = await startSession({
         connectionPlugin: true,
@@ -380,32 +380,35 @@ describe("connection", () => {
       await flush();
       expect(FakeUpstream.last).not.toBe(first);
       expect(harness.sdk.callsTo("plugins.callRpc").map(([call]) => (call as { input: unknown }).input)).toEqual([
-        { model: "gpt-realtime" },
         {},
-        { refresh: true, model: "gpt-realtime" },
+        { model: "gpt-realtime" },
         { refresh: true },
+        { refresh: true, model: "gpt-realtime" },
       ]);
       expect(harness.logEntries).toContainEqual(expect.objectContaining({
         level: "debug",
-        message: expect.stringContaining("retrying without it"),
+        message: expect.stringContaining("using its default"),
       }));
     },
   );
 
-  it.each([
-    ["prefers the connection plugin's catalog", true, true, CONNECTION_PLUGIN],
-    ["uses another catalog if the connection plugin publishes none", true, false, "catalog-provider"],
-    ["uses a catalog even without a connection plugin", false, false, "catalog-provider"],
-  ] as const)("%s", async (_name, connectionPlugin, connectionHasCatalog, expected) => {
-    const catalogPlugins = ["voice-mode", "catalog-provider", ...(connectionHasCatalog ? [CONNECTION_PLUGIN] : [])];
-    const { harness } = await startSession({ connectionPlugin, catalogPlugins, omitCatalogMetadata: true });
+  it.each([true, false])("never substitutes a different plugin's catalog (connector installed: %s)",
+    async (connectionPlugin) => {
+      const catalogPlugins = ["voice-mode", "catalog-provider"];
+      const { harness } = await startSession({ connectionPlugin, catalogPlugins });
+      await expect(harness.callRpc("models.list", { scope: "realtime" })).rejects.toThrow();
+      expect(harness.sdk.callsTo("plugins.callRpc").some(([call]) =>
+        (call as { method: string }).method === "models.list")).toBe(false);
+    },
+  );
+
+  it("uses its own connector catalog even when it is not the first list", async () => {
+    const catalogPlugins = ["voice-mode", "other", CONNECTION_PLUGIN];
+    const { harness } = await startSession({ connectionPlugin: true, catalogPlugins, omitCatalogMetadata: true });
     expect(await harness.callRpc("models.list", { scope: "realtime" })).toEqual({
       models: [{ id: "live-realtime-model", name: "live-realtime-model", vendor: "openai" }],
     });
-    const catalogCalls = harness.sdk.callsTo("plugins.callRpc")
-      .filter(([call]) => (call as { method: string }).method === "models.list");
-    expect(catalogCalls).toHaveLength(1);
-    expect(catalogCalls[0]?.[0]).toMatchObject({ pluginId: expected });
+    expect(harness.sdk.callsTo("plugins.callRpc").at(-1)?.[0]).toMatchObject({ pluginId: CONNECTION_PLUGIN });
   });
 
   it("lists realtime and transcription models live, never from a built-in list", async () => {
@@ -480,18 +483,17 @@ describe("connection", () => {
       retainedDefaults: true,
     });
     await expect(pluginOnlyHost.harness.callRpc("models.list", { scope: "delegation" })).rejects.toThrow(
-      /No model-listing plugin/,
+      /Enable your selected voice connector/,
     );
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  const missingCatalog = `The ${CONNECTION_PLUGIN} plugin provides the voice connection but no model list. ` +
-    "Update it if a newer version lists models. Calls still work with the saved model.";
+  const missingCatalog = "This connector has no model list. Leave the connection default selected.";
   it.each([
-    ["auto", true, `${missingCatalog} Or add an OpenAI API key.`],
-    ["plugin", true, `${missingCatalog} Or switch Connection away from plugin.`],
-    ["auto", false, "Install and enable a model-listing plugin, or add an OpenAI API key to list voice models."],
-    ["plugin", false, "No model-listing plugin is installed or enabled. Install one or switch Connection away from plugin."],
+    ["auto", true, missingCatalog],
+    ["plugin", true, missingCatalog],
+    ["auto", false, "Add an OpenAI or Gemini API key in Voice Mode settings."],
+    ["plugin", false, "Enable your selected voice connector."],
   ] as const)(
     "gives generic catalog setup guidance in %s mode with connection installed: %s",
     async (connection, connectionPlugin, message) => {
@@ -500,17 +502,16 @@ describe("connection", () => {
     },
   );
 
-  it("falls back to the API key in auto mode when the catalog plugin fails, and not in plugin mode", async () => {
+  it("does not use a personal key when the selected connector catalog fails", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => ({ data: [{ id: "gpt-realtime-2" }] }) })));
     const failing = { connectionPlugin: true, catalogError: new Error("Missing proxy token") };
     const auto = await startSession({ ...failing, settings: { openaiApiKey: "sk-test" } });
-    expect(await auto.harness.callRpc("models.list", { scope: "realtime" })).toEqual({
-      models: [{ id: "gpt-realtime-2", name: "gpt-realtime-2", vendor: "openai", api: "openai-realtime" }],
-    });
+    await expect(auto.harness.callRpc("models.list", { scope: "realtime" })).rejects.toThrow("Check your connection");
+    expect(fetch).not.toHaveBeenCalled();
     const noKey = await startSession(failing);
-    await expect(noKey.harness.callRpc("models.list", { scope: "realtime" })).rejects.toThrow("Missing proxy token");
+    await expect(noKey.harness.callRpc("models.list", { scope: "realtime" })).rejects.toThrow("Check your connection");
     const pluginOnly = await startSession({ ...failing, settings: { connection: "plugin", openaiApiKey: "sk-test" } });
-    await expect(pluginOnly.harness.callRpc("models.list", { scope: "realtime" })).rejects.toThrow("Missing proxy token");
+    await expect(pluginOnly.harness.callRpc("models.list", { scope: "realtime" })).rejects.toThrow("Check your connection");
   });
 
   it("lists OpenAI models for the API key, tagging realtime and GPT-Live ones", async () => {
@@ -560,7 +561,7 @@ describe("connection", () => {
       latestModelsOnly: true,
     });
     expect(await harness.callRpc("models.list", { scope: "transcription" })).toEqual({
-      models: transcribeModels,
+      models: [transcribeModels[1]],
       latestModelsOnly: true,
     });
   });
@@ -574,7 +575,7 @@ describe("connection", () => {
   it("explains the setup when there is neither a key nor a connection plugin", async () => {
     const { toBrowser } = await startSession({});
     expect(FakeUpstream.last).toBeNull();
-    expect(toBrowser()[0]).toMatchObject({ type: "ERROR", message: expect.stringMatching(/OpenAI API key/) });
+    expect(toBrowser()[0]).toMatchObject({ type: "ERROR", message: expect.stringMatching(/OpenAI or Gemini API key/) });
   });
 });
 
@@ -1315,7 +1316,7 @@ describe("agent turns", () => {
     await flush();
     expect(harness.sdk.callsTo("plugins.callRpc").map((c) => (c[0] as { input: unknown }).input)).toEqual(
       connection === "auto"
-        ? [{ model: "live-realtime-model" }, { refresh: true, model: "live-realtime-model" }]
+        ? [{}, { model: "live-realtime-model" }, { refresh: true }]
         : [{}, { refresh: true }],
     );
     if (connection === "auto") {
@@ -1324,11 +1325,11 @@ describe("agent turns", () => {
       expect(FakeUpstream.last!.init.headers).toEqual({ authorization: "Bearer sk-test" });
       FakeUpstream.last!.onerror?.();
       await flush();
-      expect(harness.sdk.callsTo("plugins.callRpc")).toHaveLength(2);
-      expect(toBrowser()[0]).toMatchObject({ type: "ERROR", message: "Voice connection failed" });
+      expect(harness.sdk.callsTo("plugins.callRpc")).toHaveLength(3);
+      expect(toBrowser()[0]).toMatchObject({ type: "ERROR", message: "Check your OpenAI key in Voice Mode settings." });
     } else {
       expect(FakeUpstream.last).toBe(first);
-      expect(toBrowser()[0]).toMatchObject({ type: "ERROR", message: expect.stringMatching(/Proxy token refresh failed/) });
+      expect(toBrowser()[0]).toMatchObject({ type: "ERROR", message: expect.stringMatching(/Check the voice connector/) });
     }
   });
 
@@ -2091,12 +2092,16 @@ describe("gpt-live", () => {
       type: "error",
       error: { code: "responses_validation_failed", message: "bad delegation tools" },
     });
-    expect(fatal.toBrowser()).toContainEqual({ type: "ERROR", message: "bad delegation tools" });
+    expect(fatal.toBrowser()).toContainEqual({ type: "ERROR", message: "GPT-Live session error" });
     expect(fatal.toBrowser().some((m) => m.type === "ENDED")).toBe(true);
 
     const early = await liveSession({}, { started: false });
     early.upstream.emit({ type: "error", error: { code: "invalid_request", message: "bad session" } });
-    expect(early.toBrowser()).toContainEqual({ type: "ERROR", message: "bad session" });
+    await flush();
+    expect(FakeUpstream.last).not.toBe(early.upstream);
+    FakeUpstream.last!.emit({ type: "error", error: { code: "invalid_request" } });
+    await flush();
+    expect(early.toBrowser()).toContainEqual({ type: "ERROR", message: "Check the voice connector’s settings in bb." });
   });
 
   it("closes gracefully: session.close, then the socket once session.closed arrives", async () => {

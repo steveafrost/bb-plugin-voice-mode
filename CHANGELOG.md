@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0
+
+Voice Mode now supports Gemini Live alongside OpenAI Realtime and GPT-Live.
+
+- Automatic tries installed realtime connectors in ID order, then saved OpenAI and Gemini keys. Pin a connector or key to prevent fallback. A direct key can bill your own account. Voice Mode never switches providers after the microphone starts.
+- Choose a voice and model for each provider. Gemini defaults to `gemini-live-1` and uses native transcription. Model lists come only from the selected source, even if a fallback key is available.
+- Keep speech when you interrupt Gemini. Answer tool calls across turn boundaries, let a status check precede a request and respect cancellations.
+- Prevent duplicate messages during slow transcription. Keep agent results and follow-ups in sync when thread events arrive early or GPT-Live omits a delegation ID.
+- Recover from failed starts, backend restarts and delayed microphone permission. Show failed sends and requests for input in the voice pill.
+- Preserve saved keys and setup guidance across Settings refreshes. Report key removal correctly in the CLI. Existing preferences migrate automatically.
+
 ## 0.3.10
 
 A second polish pass on the settings page (#19).
@@ -71,7 +82,7 @@ Fixes from a bug hunt across the composer, the session lifecycle and the realtim
 
 ## 0.3.3
 
-- Say to update the connection plugin when it is installed but too old to list models. Shopify AI before 0.6.0 provides `realtimeConnection` without `models.list`, and the model pickers used to say to install it.
+- Say to update the connection plugin when it is installed but too old to list models. Some older connectors provide `realtimeConnection` without `models.list`, and the model pickers used to say to install it.
 
 ## 0.3.2
 
@@ -95,7 +106,7 @@ Fixes from a bug hunt across the composer, the session lifecycle and the realtim
 
 ## 0.2.2
 
-- Accept `groupLabel` and `latestModelsOnly` from `shopify-ai` `models.list` and propagate them through `voiceModeRpcContract["models.list"]` to settings.
+- Accept `groupLabel` and `latestModelsOnly` from a connector's `models.list` and propagate them through `voiceModeRpcContract["models.list"]` to settings.
 - Group model pickers into `<optgroup>` sections by `groupLabel` (falling back to normalized vendor labels) in server order when multiple groups exist.
 - Show a muted filter note instead of a destructive error when `latestModelsOnly` hides a retained model.
 - Keep `settings.tsx` free of runtime imports from modules that import `@get-bb/plugin-sdk`.
@@ -108,6 +119,6 @@ Fixes from a bug hunt across the composer, the session lifecycle and the realtim
 
 ## 0.2.0
 
-- Replace hardcoded realtime and transcription model lists with live dropdowns populated from the Shopify AI plugin or OpenAI.
+- Replace hardcoded realtime and transcription model lists with live dropdowns populated from a connection plugin or OpenAI.
 - Scope the sidebar DOM observer once mounted and replace deprecated Zod URL and Web Audio APIs.
 - Target `@get-bb/plugin-sdk@0.6.132`, `zod@4.6.7`. The source repository continues to use `tsc` for typechecking.

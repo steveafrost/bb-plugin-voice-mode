@@ -1,7 +1,7 @@
 // Voice Mode: a full-duplex, interruptible voice conversation with a bb thread.
 //
 // The browser streams mic PCM over a WebSocket to this backend, which relays it
-// to an OpenAI Realtime session. The voice model is a front-end for the
+// to OpenAI Realtime, GPT-Live or Gemini Live. The voice model is a front-end for the
 // thread's coding agent: it calls function tools that this backend runs against
 // the thread through bb.sdk (send, stop, status). send_to_agent forwards the
 // user's own transcribed words by default, or the model's written instruction
@@ -16,11 +16,11 @@
 // Where the Realtime session comes from:
 // - a plugin that publishes a `realtimeConnection` rpc (e.g. a company
 //   realtime proxy or an AI gateway), found with rpc discovery; or
-// - an OpenAI API key set in this plugin's settings, sent only to OpenAI.
+// - a direct API key, sent only to its provider (OpenAI or Google).
 //
 // Settings live in the plugin's own storage, not in bb's flat Configuration
 // form, so the settings page can group them and show only what applies. The
-// API key is a 0600 file in the plugin's directory and never leaves the
+// API key for each provider is a 0600 file in the plugin's directory and never leaves the
 // backend: no rpc, realtime payload or CLI output carries it. Values saved by
 // an older version move over once, at startup.
 //
@@ -28,8 +28,10 @@
 // in the system instructions, responses the backend starts (bb updates, tool
 // follow-ups) cannot call tools, and the user gets one send_to_agent per thing
 // they say.
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { GEMINI_INPUT_HZ, GeminiSession, geminiAudio, geminiSetup, geminiText } from "./gemini";
+import { KEY_NAMES, keyStore } from "./key-store";
+import { bounded, candidates, providers, type Connection, type Candidate, type StoredModels } from "./providers";
+import { DEFAULT_GEMINI_MODEL, GEMINI_VOICES, SETUP_STEP, geminiLiveChoice, isGeminiLiveModel, isGeminiModel } from "./voice-options";
 import {
   PluginCliError,
   cliCommand,
@@ -38,7 +40,6 @@ import {
   type PluginCliResult,
   type PluginSettingDescriptor,
 } from "@get-bb/plugin-sdk";
-import { z } from "zod";
 import {
   CONNECTIONS,
   CONNECTION_SETTINGS_CHANNEL,
@@ -49,8 +50,7 @@ import {
   MODEL_SETTINGS_CHANNEL,
   SETTINGS_CHANNEL,
   VOICES,
-  VoiceModelOptionSchema,
-  VoiceModelSelectionSchema,
+  ConnectionMode,
   VoiceSettingsSchema,
   WIDGET_STYLES,
   voiceModeRpcContract,
@@ -67,11 +67,8 @@ import {
   LIVE_TRANSCRIPT_WAIT_MS,
   LiveUtteranceTracker,
   MAX_LIVE_APPEND_CHARS,
-  OPENAI_LIVE_URL,
   SEND_RULES,
   hasAudiblePcm16,
-  isLiveModel,
-  isOpenAiDelegationModel,
   liveBackendInstructions,
   liveConversationInstructions,
   lowestReasoningEffort,
@@ -93,23 +90,14 @@ const AGENT_WAIT_MS = 20 * 60_000;
 const MAX_SESSION_MS = 30 * 60_000;
 /** Largest mic frame accepted (base64 chars); the browser sends ~100 ms frames. */
 const MAX_AUDIO_FRAME = 256 * 1024;
-const OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime";
-const OPENAI_MODELS_URL = "https://api.openai.com/v1/models";
 const MODEL_KV_KEY = "modelSelection";
 const SETTINGS_KV_KEY = "voiceSettings";
 /** Set once the values an older version kept in bb's settings form have moved to SETTINGS_KV_KEY. */
 const SETTINGS_MIGRATED_KEY = `${SETTINGS_KV_KEY}:legacy-settings-migrated`;
-/** Set once the API key an older version (or a host without a plugin directory) kept in bb's settings is in the key file. */
-const SECRET_MIGRATED_KEY = `${SETTINGS_KV_KEY}:secret-in-file`;
-const API_KEY_FILE = "openai-api-key";
 const SETTING_KEYS = ["connection", "voice", "widgetStyle", "messageText", "prefixMessages"] as const;
-const MODEL_KEYS = ["realtimeModel", "transcribeModel", "delegationModel"] as const;
-const CONFIG_KEYS = [...SETTING_KEYS, ...MODEL_KEYS, "openaiApiKey"] as const;
+const MODEL_KEYS = ["realtimeModel", "geminiModel", "transcribeModel", "delegationModel"] as const;
+const CONFIG_KEYS = [...SETTING_KEYS, ...MODEL_KEYS, "geminiVoice", "openaiApiKey", "geminiApiKey"] as const;
 type ConfigKey = (typeof CONFIG_KEYS)[number];
-const OPENAI_REALTIME_PATTERN = /^gpt-(?:realtime|live)/i;
-const NON_CHAT_REALTIME_PATTERN = /(?:whisper|translate|transcribe)/i;
-const OPENAI_TRANSCRIBE_PATTERN = /(?:^whisper-|-transcribe(?:$|-)|^gpt-transcribe(?:$|-))/i;
-const REALTIME_ONLY_STT_PATTERN = /(?:live-transcribe|realtime)/i;
 /** How long to wait for session.closed before closing a Live socket. */
 const LIVE_CLOSE_WAIT_MS = 1500;
 /** Optional marker on forwarded speech, so the agent knows it was spoken. */
@@ -118,7 +106,6 @@ export const VOICE_PREFIX = "[Voice Mode] ";
 const MAX_UTTERANCES = 5;
 /** How long a send waits for the user's words to finish transcribing. */
 const TRANSCRIPT_WAIT_MS = 10_000;
-const CONNECTION_RPC = "realtimeConnection";
 /** Transcript timestamps can trail the delegation's offset slightly. */
 const DELEGATION_SPEECH_SLACK_MS = 200;
 const MAX_FOLLOW_UP_REFUSALS = 2;
@@ -165,23 +152,17 @@ const LEGACY_SETTINGS: Record<(typeof SETTING_KEYS)[number], PluginSettingDescri
   },
 };
 
-const LEGACY_API_KEY: PluginSettingDescriptor = {
-  type: "string",
-  label: "OpenAI API key",
-  description:
-    "Used when Connection is OpenAI API key, or as the automatic fallback when no connection plugin is available. Audio goes straight to OpenAI. Stored on the bb server host only.",
-  secret: true,
-};
-
 /** Read stored settings, keeping each valid field and defaulting the rest. */
 function parseVoiceSettings(raw: unknown): VoiceSettings {
   const source: Record<string, unknown> = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const connection = VoiceSettingsSchema.shape.connection.safeParse(source.connection);
   const voice = VoiceSettingsSchema.shape.voice.safeParse(source.voice);
+  const geminiVoice = VoiceSettingsSchema.shape.geminiVoice.safeParse(source.geminiVoice);
   const widgetStyle = VoiceSettingsSchema.shape.widgetStyle.safeParse(source.widgetStyle);
   const messageText = VoiceSettingsSchema.shape.messageText.safeParse(source.messageText);
   return {
     connection: connection.success ? connection.data : DEFAULT_VOICE_SETTINGS.connection,
+    ...(geminiVoice.success && geminiVoice.data ? { geminiVoice: geminiVoice.data } : {}),
     voice: voice.success ? voice.data : DEFAULT_VOICE_SETTINGS.voice,
     widgetStyle: widgetStyle.success ? widgetStyle.data : DEFAULT_VOICE_SETTINGS.widgetStyle,
     messageText: messageText.success ? messageText.data : DEFAULT_VOICE_SETTINGS.messageText,
@@ -190,20 +171,9 @@ function parseVoiceSettings(raw: unknown): VoiceSettings {
   };
 }
 
-function isMissingFile(error: unknown): boolean {
-  return error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR");
-}
-
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
-
-const ProviderModelsOutput = z.object({
-  scope: z.string().optional(),
-  fetchedAt: z.number().optional(),
-  latestModelsOnly: z.boolean().optional(),
-  models: z.array(VoiceModelOptionSchema),
-});
 
 /** Messages the backend sends to the browser. */
 export type ServerToBrowser =
@@ -219,26 +189,7 @@ export type ServerToBrowser =
 /** Messages the browser sends to the backend. */
 export type BrowserToServer = { type: "AUDIO"; base64Data: string } | { type: "END" };
 
-/** What a connection-providing plugin's `realtimeConnection` rpc returns. */
-const RealtimeConnection = z
-  .object({
-    protocol: z.enum(["openai-realtime", "openai-live"]),
-    url: z.url().refine((url) => url.startsWith("wss://"), "realtimeConnection url must use wss://"),
-  headers: z.record(z.string(), z.string()).default({}),
-  model: z.string().optional(),
-  })
-  .refine((c) => c.protocol !== "openai-live" || Boolean(c.model?.trim()), {
-    message: "realtimeConnection model is required for openai-live",
-    path: ["model"],
-});
-type RealtimeConnection = z.infer<typeof RealtimeConnection>;
 type DelegationChoice = { model: string; reasoningEffort?: string };
-
-function isConnectionInputError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  if ("code" in error) return error.code === "invalid_input";
-  return /\b(?:unrecognized|unknown|unexpected) keys?\b[^\n]*\bmodel\b/i.test(error.message);
-}
 
 const SEND_VERBATIM = {
   type: "function",
@@ -357,24 +308,21 @@ export default async function plugin(bb: BbPluginApi) {
   const modelMigrationPending = (await kv.get<boolean>(modelMigrationKey)) !== true;
   const readLegacyModel = modelMigrationPending && (await kv.get(MODEL_KV_KEY)) === undefined;
 
-  // The plugin's own directory, on hosts that have one (bb 0.52 and later).
-  // Without it the key stays in bb's secret setting: it never goes into kv.
-  const storage = bb.storage as { experimental_directory?: () => string };
-  const secretStorageMode: VoiceSettingsSnapshot["secretStorageMode"] =
-    typeof storage.experimental_directory === "function" ? "file" : "legacy-settings";
-  const apiKeyPath = () => join(storage.experimental_directory!(), API_KEY_FILE);
-
+  let lastFailure: { mode: VoiceSettings["connection"]; step: string } | undefined;
+  const keys = await keyStore(bb, () => {
+    lastFailure = undefined;
+    announceSettings();
+    announceConnection();
+  });
+  const provider = providers(bb, keys.read, () => announceSettings());
   const settingsMigrationPending = (await kv.get<boolean>(SETTINGS_MIGRATED_KEY)) !== true;
-  const secretMigrationPending = secretStorageMode === "file" && (await kv.get<boolean>(SECRET_MIGRATED_KEY)) !== true;
-
   // bb reads only declared keys, and draws a Configuration card for every one
   // declared. So declare the old fields only on the load that moves them, and
-  // nothing at all once the key has a file of its own.
+  // nothing at all once the key has a file of its own. Missing migration
+  // markers alone cannot distinguish a fresh install from a legacy host.
   const legacyDescriptors: Record<string, PluginSettingDescriptor> = {
     ...(settingsMigrationPending ? LEGACY_SETTINGS : {}),
-    ...(settingsMigrationPending || secretMigrationPending || secretStorageMode === "legacy-settings"
-      ? { openaiApiKey: LEGACY_API_KEY }
-      : {}),
+    ...keys.descriptors,
     ...(readLegacyModel
       ? {
           model: {
@@ -388,52 +336,6 @@ export default async function plugin(bb: BbPluginApi) {
       : {}),
   };
   const legacy = Object.keys(legacyDescriptors).length > 0 ? bb.settings.define(legacyDescriptors) : null;
-  const legacyHasKey = "openaiApiKey" in legacyDescriptors;
-  /** The key is still in bb's settings because moving it to the file failed on this load. */
-  let keyStillInLegacy = false;
-
-  const legacyApiKey = async (): Promise<string> => {
-    if (!legacy || !legacyHasKey) return "";
-    const value = (await legacy.get()).openaiApiKey;
-    return typeof value === "string" ? value.trim() : "";
-  };
-
-  async function clearLegacyApiKey(): Promise<void> {
-    try {
-      await legacy?.experimental_set?.({ openaiApiKey: null });
-    } catch (error) {
-      bb.log.warn(`voice settings: could not clear the API key from bb's settings: ${errorMessage(error)}`);
-    }
-  }
-
-  async function readApiKey(): Promise<string> {
-    if (secretStorageMode !== "file") return legacyApiKey();
-    try {
-      const key = (await readFile(apiKeyPath(), "utf8")).trim();
-      if (key) return key;
-    } catch (error) {
-      if (!isMissingFile(error)) throw error;
-    }
-    return keyStillInLegacy ? legacyApiKey() : "";
-  }
-
-  /** Write the key to its 0600 file, or delete the file when there is no key. */
-  async function writeApiKeyFile(apiKey: string | null): Promise<boolean> {
-    const key = apiKey?.trim() ?? "";
-    const path = apiKeyPath();
-    if (!key) {
-      await rm(path).catch((error: unknown) => {
-        if (!isMissingFile(error)) throw error;
-      });
-      return false;
-    }
-    await mkdir(storage.experimental_directory!(), { recursive: true, mode: 0o700 });
-    await writeFile(path, key, { mode: 0o600 });
-    // The mode above applies only to a file this call created.
-    await chmod(path, 0o600);
-    return true;
-  }
-
   const announceSettings = () => bb.realtime.publish(SETTINGS_CHANNEL, { at: Date.now() });
   // The live model lists depend on the connection mode and the API key, so
   // say when either changes (never what it changed to) and the page reloads them.
@@ -451,25 +353,13 @@ export default async function plugin(bb: BbPluginApi) {
         ...Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)),
       });
       await kv.set(SETTINGS_KV_KEY, next);
+      if (next.connection !== current.connection) lastFailure = undefined;
       announceSettings();
       if (next.connection !== current.connection) announceConnection();
       return next;
     });
     settingsWrite = write.catch(() => {});
     return write;
-  }
-
-  async function setApiKey(apiKey: string | null): Promise<boolean> {
-    if (secretStorageMode !== "file") {
-      throw new Error(
-        "This bb version keeps the OpenAI API key in the plugin's Configuration field. Change it there, or update bb.",
-      );
-    }
-    const saved = await writeApiKeyFile(apiKey);
-    if (!saved) keyStillInLegacy = false;
-    announceSettings();
-    announceConnection();
-    return saved;
   }
 
   if (legacy) {
@@ -484,21 +374,7 @@ export default async function plugin(bb: BbPluginApi) {
         }),
       );
     }
-    if (secretMigrationPending) {
-      try {
-        const key = await legacyApiKey();
-        if (key) {
-          // A key the user already saved to the file wins over the old one.
-          if (!(await readApiKey())) await writeApiKeyFile(key);
-          await clearLegacyApiKey();
-        }
-        await kv.set(SECRET_MIGRATED_KEY, true);
-      } catch (error) {
-        // Keep using the key where it is, and try the move again on the next load.
-        keyStillInLegacy = true;
-        bb.log.warn(`voice settings: could not move the API key to its file: ${errorMessage(error)}`);
-      }
-    }
+    await keys.migrate(legacy);
     if (modelMigrationPending && readLegacyModel) {
       const { model } = await legacy.get();
       if (typeof model === "string" && model && model !== DEFAULT_REALTIME_MODEL && (await kv.get(MODEL_KV_KEY)) === undefined) {
@@ -518,21 +394,7 @@ export default async function plugin(bb: BbPluginApi) {
           bb.log.warn(`voice settings: could not save a change made in bb's settings: ${errorMessage(error)}`);
         });
       }
-      if (!legacyHasKey || next.openaiApiKey === prev.openaiApiKey) return;
-      if (secretStorageMode !== "file") {
-        announceSettings();
-        announceConnection();
-        return;
-      }
-      // A key typed into the old field belongs in the file. A cleared field
-      // (this move clears it too) leaves the file alone.
-      const key = typeof next.openaiApiKey === "string" ? next.openaiApiKey.trim() : "";
-      if (!key) return;
-      void setApiKey(key)
-        .then(clearLegacyApiKey)
-        .catch((error: unknown) => {
-          bb.log.warn(`voice settings: could not move the API key to its file: ${errorMessage(error)}`);
-        });
+      keys.onChange(next, prev);
     });
   }
   if (settingsMigrationPending) await kv.set(SETTINGS_MIGRATED_KEY, true);
@@ -566,167 +428,97 @@ export default async function plugin(bb: BbPluginApi) {
   bb.events.on("thread.failed", ({ thread }) => each(thread.id, (w) => w.settled({ failed: true, text: null })));
   bb.events.on("interaction.pending", ({ thread }) => each(thread.id, (w) => w.pending()));
 
-  async function loadStoredModelSelection(): Promise<VoiceModelSelection> {
-    const stored = await bb.storage.kv.get<unknown>(MODEL_KV_KEY);
-    const parsed = VoiceModelSelectionSchema.partial().safeParse(stored);
-    if (!parsed.success) return { realtimeModel: "", transcribeModel: "", delegationModel: "" };
+  async function loadStoredModelSelection(): Promise<StoredModels> {
+    // Validate each field independently: one corrupt value must not reset
+    // another provider's explicit choice on the next settings write.
+    const stored = await bb.storage.kv.get<Partial<Record<keyof StoredModels, unknown>>>(MODEL_KV_KEY);
+    const read = (key: keyof VoiceModelSelection) => {
+      const raw = stored?.[key];
+      return typeof raw === "string" ? raw.trim() : "";
+    };
+    const openai = (id: string) => isGeminiModel(id) ? "" : id;
+    // A legacy single picker may already contain a Gemini id. Never apply
+    // it to OpenAI, even on an automatic fallback or a host upgrade.
+    const preferredFamily = stored?.preferredFamily;
+    const realtimeModel = read("realtimeModel");
+    const geminiModel = geminiLiveChoice(read("geminiModel")) || geminiLiveChoice(realtimeModel);
     return {
-      realtimeModel: parsed.data.realtimeModel?.trim() ?? "",
-      transcribeModel: parsed.data.transcribeModel?.trim() ?? "",
-      delegationModel: parsed.data.delegationModel?.trim() ?? "",
+      realtimeModel: openai(realtimeModel),
+      ...(preferredFamily === "gemini" || preferredFamily === "openai" ? { preferredFamily } : {}),
+      ...(geminiModel ? { geminiModel } : {}),
+      transcribeModel: openai(read("transcribeModel")),
+      delegationModel: openai(read("delegationModel")),
     };
   }
 
-  const withDefaultModels = (selection: VoiceModelSelection): VoiceModelSelection => ({
-    realtimeModel: selection.realtimeModel,
+  const withDefaultModels = ({ preferredFamily: _, ...selection }: StoredModels): VoiceModelSelection => ({
+    ...selection,
     transcribeModel: selection.transcribeModel || DEFAULT_TRANSCRIBE_MODEL,
-    delegationModel: selection.delegationModel,
   });
 
   async function loadModelSelection(): Promise<VoiceModelSelection> {
     return withDefaultModels(await loadStoredModelSelection());
   }
 
-  async function saveModelSelection(patch: Partial<VoiceModelSelection>): Promise<VoiceModelSelection> {
+  // Two clients can update the two providers' model pickers concurrently.
+  let modelWrite: Promise<unknown> = Promise.resolve();
+  function saveModelSelection(patch: Partial<VoiceModelSelection>) {
+    const write = modelWrite.then(() => updateModels(patch));
+    modelWrite = write.catch(() => {});
+    return write;
+  }
+
+  async function updateModels(patch: Partial<VoiceModelSelection>): Promise<VoiceModelSelection> {
     const current = await loadStoredModelSelection();
-    const next: VoiceModelSelection = {
+    const geminiModel = patch.geminiModel?.trim();
+    if (geminiModel && !isGeminiLiveModel(geminiModel)) {
+      throw new PluginCliError(`Choose a conversational Gemini Live model, such as ${DEFAULT_GEMINI_MODEL}.`, { code: "invalid_value" });
+    }
+    if ([patch.realtimeModel, patch.transcribeModel, patch.delegationModel].some((id) => id && isGeminiModel(id.trim()))) {
+      throw new Error("Use geminiModel for Gemini Live models.");
+    }
+    const next: StoredModels = {
+      geminiModel: geminiModel ?? current.geminiModel,
       realtimeModel: patch.realtimeModel !== undefined ? patch.realtimeModel.trim() : current.realtimeModel,
       transcribeModel: patch.transcribeModel !== undefined ? patch.transcribeModel.trim() : current.transcribeModel,
       delegationModel: patch.delegationModel !== undefined ? patch.delegationModel.trim() : current.delegationModel,
     };
+    if (!next.geminiModel) delete next.geminiModel;
+    if (next.geminiModel && next.realtimeModel) {
+      // A single picker change breaks the tie without erasing the other
+      // provider's saved choice. A bulk import has no implied preference.
+      if (patch.geminiModel === undefined && patch.realtimeModel !== undefined) next.preferredFamily = "openai";
+      else if (patch.realtimeModel === undefined && patch.geminiModel !== undefined) next.preferredFamily = "gemini";
+      else if (current.preferredFamily) next.preferredFamily = current.preferredFamily;
+    }
     await bb.storage.kv.set(MODEL_KV_KEY, next);
+    if (lastFailure) { lastFailure = undefined; announceSettings(); }
     bb.realtime.publish(MODEL_SETTINGS_CHANNEL, { at: Date.now() });
     return withDefaultModels(next);
   }
 
-  async function discoverConnectionProvider() {
-    const methods = await bb.sdk.plugins.experimental_discoverRpc({ method: CONNECTION_RPC });
-    return methods.find((entry) => entry.method === CONNECTION_RPC && entry.pluginId !== PLUGIN_ID);
-  }
-
-  /** Every installed plugin that offers a realtime connection, in the order sessions would ask them. */
-  async function detectConnectionPlugins(): Promise<Array<{ pluginId: string }>> {
-    try {
-      const methods = await bb.sdk.plugins.experimental_discoverRpc({ method: CONNECTION_RPC });
-      const ids = methods
-        .filter((entry) => entry.method === CONNECTION_RPC && entry.pluginId !== PLUGIN_ID)
-        .map((entry) => entry.pluginId);
-      return [...new Set(ids)].map((pluginId) => ({ pluginId }));
-    } catch (error) {
-      bb.log.debug(`voice settings: could not discover connection plugins: ${errorMessage(error)}`);
-      return [];
-    }
-  }
-
   async function settingsSnapshot(): Promise<VoiceSettingsSnapshot> {
-    const [values, key, detectedPlugins] = await Promise.all([loadSettings(), readApiKey(), detectConnectionPlugins()]);
-    return { ...values, hasOpenaiApiKey: Boolean(key), secretStorageMode, detectedPlugins };
+    const [values, openai, gemini, detectedPlugins] = await Promise.all([
+      loadSettings(), keys.read("openaiApiKey"), keys.read("geminiApiKey"), provider.discover(),
+    ]);
+    const mode = values.connection;
+    const first = candidates(mode, detectedPlugins).find((source) => source.startsWith("plugin:") ||
+      (source === "openai-api-key" ? openai : gemini));
+    const nextStep = !first ? setupStep(mode) : lastFailure?.mode === mode ? lastFailure.step : undefined;
+    const family = provider.family(first ?? (mode === "gemini-api-key" ? mode : undefined));
+    return { ...values, hasOpenaiApiKey: Boolean(openai), hasGeminiApiKey: Boolean(gemini),
+      secretStorageMode: keys.mode, detectedPlugins, ...(nextStep ? { nextStep } : {}), ...(family ? { family } : {}) };
   }
 
-  const outdatedModelListMessage = (pluginId: string) =>
-    `The ${pluginId} plugin provides the voice connection but no model list. Update it if a newer version lists models. Calls still work with the saved model.`;
-
-  async function listLiveModels(
-    scope: "realtime" | "transcription" | "delegation",
-    refresh = false,
-    sourceOverride?: (typeof CONNECTIONS)[number],
-  ): Promise<{ models: VoiceModelOption[]; latestModelsOnly?: boolean }> {
-    const [{ connection }, openaiApiKey] = await Promise.all([loadSettings(), readApiKey()]);
-    const mode = sourceOverride ?? connection;
-    let outdatedProvider: string | null = null;
-
-    if (mode !== "openai-api-key") {
-      const [connProvider, methods] = await Promise.all([
-        discoverConnectionProvider(),
-        bb.sdk.plugins.experimental_discoverRpc({ method: "models.list" }),
-      ]);
-      const catalogs = methods.filter((entry) => entry.method === "models.list" && entry.pluginId !== PLUGIN_ID);
-      const provider = catalogs.find((entry) => entry.pluginId === connProvider?.pluginId) ?? catalogs[0];
-      if (provider) {
-        // Like resolveConnection: in auto mode a failing plugin falls back to the API key.
-        const res = await bb.sdk.plugins.callRpc({
-          pluginId: provider.pluginId,
-          method: "models.list",
-          input: {
-            scope: scope === "delegation" ? "chat" : scope,
-            ...(scope !== "realtime" ? { vendor: "openai" } : {}),
-            ...(refresh ? { refresh: true } : {}),
-          },
-          outputSchema: ProviderModelsOutput,
-        }).catch((error: unknown) => {
-          if (mode !== "auto" || !openaiApiKey) throw error;
-          const message = error instanceof Error ? error.message : String(error);
-          bb.log.warn(`voice models: ${provider.pluginId} could not list models: ${message}; using the OpenAI API key`);
-          return null;
-        });
-        if (res) return {
-          models:
-            scope === "delegation"
-              ? res.models.filter(
-                  (m) =>
-                    isOpenAiDelegationModel(m.id) &&
-                    (!m.api || m.api === "openai-responses" || m.api === "openai-completions"),
-                )
-              : res.models,
-          ...(res.latestModelsOnly !== undefined ? { latestModelsOnly: res.latestModelsOnly } : {}),
-        };
-      }
-      outdatedProvider = connProvider?.pluginId ?? null;
-      if (mode === "plugin") {
-        throw new Error(
-          outdatedProvider
-            ? `${outdatedModelListMessage(outdatedProvider)} Or switch Connection away from plugin.`
-            : "No model-listing plugin is installed or enabled. Install one or switch Connection away from plugin.",
-        );
-      }
-    }
-
-    const key = openaiApiKey;
-    if (!key) {
-      throw new Error(
-        mode === "openai-api-key"
-          ? "Add an OpenAI API key in Voice Mode settings to list voice models."
-          : outdatedProvider
-            ? `${outdatedModelListMessage(outdatedProvider)} Or add an OpenAI API key.`
-            : "Install and enable a model-listing plugin, or add an OpenAI API key to list voice models.",
-      );
-    }
-    const response = await fetch(OPENAI_MODELS_URL, {
-      method: "GET",
-      headers: { authorization: `Bearer ${key}` },
-    });
-    if (!response.ok) {
-      throw new Error(`OpenAI /v1/models responded ${response.status}`);
-    }
-    const payload = (await response.json()) as { data?: Array<{ id?: string; created?: number }> };
-    const matched = (payload.data ?? [])
-      .map((item) => ({
-        id: item?.id?.trim() ?? "",
-        created: typeof item?.created === "number" ? item.created : 0,
-      }))
-      .filter(({ id }) => {
-        if (!id) return false;
-        if (scope === "realtime") {
-          return OPENAI_REALTIME_PATTERN.test(id) && !NON_CHAT_REALTIME_PATTERN.test(id);
-        }
-        if (scope === "delegation") return isOpenAiDelegationModel(id);
-        return OPENAI_TRANSCRIBE_PATTERN.test(id) && !REALTIME_ONLY_STT_PATTERN.test(id);
-      })
-      .sort((a, b) =>
-        scope === "delegation" ? b.created - a.created || b.id.localeCompare(a.id) : a.id.localeCompare(b.id),
-      );
-    return {
-      models: matched.map(({ id }) => ({
-        id,
-        name: id,
-        vendor: "openai",
-        ...(scope === "realtime" ? { api: isLiveModel(id) ? "openai-live" : "openai-realtime" } : {}),
-      })),
-    };
+  function setupStep(mode: VoiceSettings["connection"]) {
+    if (mode === "auto") return SETUP_STEP;
+    if (mode === "plugin") return "Enable a realtime connection plugin in bb settings.";
+    if (mode.startsWith("plugin:")) return `Enable ${mode.slice(7)} in bb settings.`;
+    return `Add ${mode === "gemini-api-key" ? "a Gemini" : "an OpenAI"} API key in Voice Mode settings.`;
   }
 
   bb.rpc.register(voiceModeRpcContract, {
-    "models.list": async ({ scope, refresh }) => listLiveModels(scope, refresh === true),
+    "models.list": async ({ scope, refresh }) => provider.list((await loadSettings()).connection, scope, refresh === true),
     "modelSettings.get": () => loadModelSelection(),
     "modelSettings.set": (patch) => saveModelSelection(patch),
     "settings.get": () => settingsSnapshot(),
@@ -734,7 +526,8 @@ export default async function plugin(bb: BbPluginApi) {
       await saveSettings(patch);
       return settingsSnapshot();
     },
-    "apiKey.set": async ({ apiKey }) => ({ hasOpenaiApiKey: await setApiKey(apiKey) }),
+    "apiKey.set": async ({ apiKey }) => ({ hasOpenaiApiKey: await keys.set("openaiApiKey", apiKey) }),
+    "geminiApiKey.set": async ({ apiKey }) => ({ hasGeminiApiKey: await keys.set("geminiApiKey", apiKey) }),
   });
 
   // `bb voice-mode config`: everything the settings page edits, for scripts and agents.
@@ -761,10 +554,13 @@ export default async function plugin(bb: BbPluginApi) {
   /** Every setting as the CLI shows it. The API key is only ever "set" or "not set". */
   async function configValues() {
     const [snapshot, models] = await Promise.all([settingsSnapshot(), loadModelSelection()]);
-    const { hasOpenaiApiKey, secretStorageMode: _mode, detectedPlugins, ...values } = snapshot;
+    const { hasOpenaiApiKey, hasGeminiApiKey, family: _family, secretStorageMode: _mode, detectedPlugins, ...values } = snapshot;
     return {
       ...values,
       ...models,
+      geminiVoice: snapshot.geminiVoice ?? GEMINI_VOICES[0],
+      geminiModel: models.geminiModel || "",
+      geminiApiKey: hasGeminiApiKey ? "set" : "not set",
       openaiApiKey: hasOpenaiApiKey ? ("set" as const) : ("not set" as const),
       connectionPlugins: detectedPlugins.map((plugin) => plugin.pluginId),
     };
@@ -776,6 +572,8 @@ export default async function plugin(bb: BbPluginApi) {
     if (message) return { exitCode: 0, stdout: `${message}\n` };
     const shown: Record<string, string> = {
       ...Object.fromEntries(CONFIG_KEYS.map((key) => [key, String(values[key])])),
+      ...(values.nextStep ? { nextStep: values.nextStep } : {}),
+      geminiModel: values.geminiModel || "(connection default)",
       realtimeModel: values.realtimeModel || "(connection default)",
       delegationModel: values.delegationModel || "(auto)",
       connectionPlugins: values.connectionPlugins.join(", ") || "(none installed)",
@@ -785,24 +583,16 @@ export default async function plugin(bb: BbPluginApi) {
     return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
   }
 
-  async function writeConfigApiKey(apiKey: string | null): Promise<void> {
-    if (secretStorageMode === "file") {
-      await setApiKey(apiKey);
-      return;
-    }
-    if (!legacy || typeof legacy.experimental_set !== "function") {
-      throw new PluginCliError("this bb version can only change the OpenAI API key in Settings → Plugins → Voice Mode", {
-        code: "unsupported",
-      });
-    }
-    // The settings listener announces the change.
-    await legacy.experimental_set({ openaiApiKey: apiKey?.trim() || null });
-  }
-
   async function writeConfig(key: ConfigKey, value: string | null): Promise<void> {
     switch (key) {
-      case "connection":
-        await saveSettings({ connection: value === null ? DEFAULT_VOICE_SETTINGS.connection : oneOf(key, value, CONNECTIONS) });
+      case "connection": {
+        const parsed = ConnectionMode.safeParse(value ?? "auto");
+        if (!parsed.success) throw new PluginCliError("Choose auto, plugin, plugin:<id>, openai-api-key or gemini-api-key.", { code: "invalid_value" });
+        await saveSettings({ connection: parsed.data });
+        return;
+      }
+      case "geminiVoice":
+        await saveSettings({ geminiVoice: value === null ? GEMINI_VOICES[0] : oneOf(key, value, GEMINI_VOICES) });
         return;
       case "voice":
         await saveSettings({ voice: value === null ? DEFAULT_VOICE_SETTINGS.voice : oneOf(key, value, VOICES) });
@@ -816,6 +606,7 @@ export default async function plugin(bb: BbPluginApi) {
       case "prefixMessages":
         await saveSettings({ prefixMessages: value === null ? DEFAULT_VOICE_SETTINGS.prefixMessages : booleanValue(key, value) });
         return;
+      case "geminiModel":
       case "realtimeModel":
       case "transcribeModel":
       case "delegationModel":
@@ -823,7 +614,8 @@ export default async function plugin(bb: BbPluginApi) {
         await saveModelSelection({ [key]: value ?? "" });
         return;
       case "openaiApiKey":
-        await writeConfigApiKey(value);
+      case "geminiApiKey":
+        await keys.set(key, value, true);
         return;
     }
   }
@@ -843,14 +635,14 @@ export default async function plugin(bb: BbPluginApi) {
         commands: {
           config: cliCommand({
             summary: "Show every setting.",
-            description: "The OpenAI API key shows as set or not set, never its value.",
+            description: "Each API key shows as set or not set, never its value.",
             options: jsonOption,
             run: ({ options }) => configResult(options.json),
           }),
           "config set": cliCommand({
             summary: "Change one setting.",
             description:
-              "Pass the OpenAI API key with --value-stdin to keep it out of your shell history. It is stored on the bb host and never printed.",
+              "Pass either API key with --value-stdin to keep it out of your shell history. It is stored on the bb host and never printed.",
             options: {
               ...jsonOption,
               value: {
@@ -875,12 +667,12 @@ export default async function plugin(bb: BbPluginApi) {
               await writeConfig(key, value.trim());
               return configResult(
                 options.json,
-                key === "openaiApiKey" ? "Saved the OpenAI API key." : `Set ${key} to ${value.trim() || "its default"}.`,
+                key === "openaiApiKey" || key === "geminiApiKey" ? `${value.trim() ? "Saved" : "Removed"} the ${KEY_NAMES[key]} API key.` : `Set ${key} to ${value.trim() || "its default"}.`,
               );
             },
           }),
           "config unset": cliCommand({
-            summary: "Reset one setting to its default, or remove the OpenAI API key.",
+            summary: "Reset one setting to its default, or remove an API key.",
             options: jsonOption,
             positionals: [keyPositional],
             run: async ({ options, positionals }) => {
@@ -888,7 +680,7 @@ export default async function plugin(bb: BbPluginApi) {
               await writeConfig(key, null);
               return configResult(
                 options.json,
-                key === "openaiApiKey" ? "Removed the OpenAI API key." : `Reset ${key} to its default.`,
+                key === "openaiApiKey" || key === "geminiApiKey" ? `Removed the ${KEY_NAMES[key]} API key.` : `Reset ${key} to its default.`,
               );
             },
           }),
@@ -898,81 +690,6 @@ export default async function plugin(bb: BbPluginApi) {
   } catch (error) {
     // A host too old for plugin CLIs still gets the settings page.
     bb.log.warn(`voice settings: could not register the bb ${PLUGIN_ID} command: ${errorMessage(error)}`);
-  }
-
-  async function pluginConnection(
-    refresh: boolean,
-    realtimeModel: string,
-  ): Promise<(RealtimeConnection & { pluginId: string }) | null> {
-    const provider = await discoverConnectionProvider();
-    if (!provider) return null;
-    const args = {
-      pluginId: provider.pluginId,
-      method: CONNECTION_RPC,
-      outputSchema: RealtimeConnection,
-    };
-    const input: { refresh?: boolean } = refresh ? { refresh: true } : {};
-    let result: RealtimeConnection;
-    try {
-      result = await bb.sdk.plugins.callRpc({ ...args, input: realtimeModel ? { ...input, model: realtimeModel } : input });
-    } catch (error) {
-      if (!realtimeModel || !isConnectionInputError(error)) throw error;
-      bb.log.debug(
-        `voice session: ${provider.pluginId} rejected the connection input with a model override; retrying without it`,
-      );
-      result = await bb.sdk.plugins.callRpc({ ...args, input });
-    }
-    return { ...RealtimeConnection.parse(result), pluginId: provider.pluginId };
-  }
-
-  async function resolveConnection(refresh = false): Promise<RealtimeConnection & { source: string }> {
-    const [{ connection }, openaiApiKey, stored] = await Promise.all([
-      loadSettings(),
-      readApiKey(),
-      loadStoredModelSelection(),
-    ]);
-    const apiKeyRealtimeModel = stored.realtimeModel || DEFAULT_REALTIME_MODEL;
-    if (connection !== "openai-api-key") {
-      let fromPlugin: (RealtimeConnection & { pluginId: string }) | null = null;
-      try {
-        fromPlugin = await pluginConnection(refresh, stored.realtimeModel);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        bb.log.warn(`voice session: connection plugin failed: ${message}`);
-        if (connection === "plugin") {
-          throw needsConfiguration(`The realtime connection plugin failed: ${message}`);
-        }
-      }
-      if (fromPlugin) {
-        const { pluginId, ...rest } = fromPlugin;
-        return { ...rest, source: `plugin ${pluginId}` };
-      }
-      if (connection === "plugin") {
-        throw needsConfiguration("No realtime connection plugin is installed. Install one or use an OpenAI API key.");
-      }
-    }
-    const key = openaiApiKey;
-    if (!key) {
-      throw needsConfiguration("Add an OpenAI API key in Voice Mode settings (or install a realtime connection plugin).");
-    }
-    if (isLiveModel(apiKeyRealtimeModel)) {
-      return {
-        protocol: "openai-live",
-        url: OPENAI_LIVE_URL,
-        headers: { authorization: `Bearer ${key}` },
-        model: apiKeyRealtimeModel,
-        source: "api-key",
-      };
-    }
-    const url = new URL(OPENAI_REALTIME_URL);
-    url.searchParams.set("model", apiKeyRealtimeModel);
-    return {
-      protocol: "openai-realtime",
-      url: url.toString(),
-      headers: { authorization: `Bearer ${key}` },
-      model: apiKeyRealtimeModel,
-      source: "api-key",
-    };
   }
 
   bb.http.experimental_websocket("/session", ({ url }) => {
@@ -1012,14 +729,19 @@ export default async function plugin(bb: BbPluginApi) {
     let live = false;
     const activeLiveResponses = new Map<string, { delegationId: string; isFollowUp: boolean }>();
     const latestResponseByDelegation = new Map<string, string>();
+    // Keep late follow-ups tool-locked without blocking newer delegations.
+    const followUpLocks = new Set<string>();
+    let undelegatedSpeech = false;
     let pendingFollowUp: { eventId: string; delegationId: string } | null = null;
     const pendingContinuations = new Map<string, number>();
     const followUpRefusals = new Map<string, number>();
-    const delegationOffsets = new Map<string, number>();
+    // Presence identifies a user delegation even if the provider omits its offset.
+    const delegationOffsets = new Map<string, number | undefined>();
     const pendingCommentaries = new Set<string>();
     let commentaryTimer: ReturnType<typeof setTimeout> | null = null;
     let lastUserTranscriptAt = Number.NEGATIVE_INFINITY;
-    let pickedDelegationModel = "";
+    let gemini: GeminiSession | null = null;
+    let handshake: ReturnType<typeof setTimeout> | undefined;
     let lastAudibleAt = Number.NEGATIVE_INFINITY;
     let eventSeq = 0;
     let closeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1031,10 +753,12 @@ export default async function plugin(bb: BbPluginApi) {
     // their conversation item; transcripts land asynchronously.
     type Utterance = { itemId: string; text: string | null; done: boolean; wake: Array<() => void> };
     const utterances: Utterance[] = [];
+    const claimed = new Map<string, Utterance>();
+    let transcriptionQueue = Promise.resolve();
     // Items already forwarded (or dropped), so a late transcript can't requeue one.
     const settledItems = new Set<string>();
     const utteranceFor = (itemId: string): Utterance => {
-      let found = utterances.find((u) => u.itemId === itemId);
+      let found = claimed.get(itemId) ?? utterances.find((u) => u.itemId === itemId);
       if (!found && settledItems.has(itemId)) return { itemId, text: null, done: true, wake: [] };
       if (!found) {
         found = { itemId, text: null, done: false, wake: [] };
@@ -1053,11 +777,13 @@ export default async function plugin(bb: BbPluginApi) {
       utterance.done
         ? Promise.resolve()
         : new Promise<void>((resolve) => {
-            const timer = setTimeout(resolve, TRANSCRIPT_WAIT_MS);
-            utterance.wake.push(() => {
+            const wake = () => {
               clearTimeout(timer);
               resolve();
-            });
+            };
+            const timer = setTimeout(wake, TRANSCRIPT_WAIT_MS);
+            timer.unref?.();
+            utterance.wake.push(wake);
           });
     // A forgotten session keeps streaming mic audio to a paid API, so end it
     // after IDLE_MS with nobody talking and no reply playing; while an agent
@@ -1124,7 +850,13 @@ export default async function plugin(bb: BbPluginApi) {
       return recheckingBlocked;
     };
     const toUpstream = (message: unknown) => {
-      if (upstream?.readyState === WebSocket.OPEN) upstream.send(JSON.stringify(message));
+      if (upstream?.readyState !== WebSocket.OPEN) return;
+      try {
+        upstream.send(JSON.stringify(message));
+      } catch {
+        if (!ready) throw new Error("Could not configure the voice connection");
+        if (!closed) fail(new Error("Voice connection ended. Start a new voice chat."));
+      }
     };
     const turnEvents: TurnEvents = {
       active() {
@@ -1161,6 +893,9 @@ export default async function plugin(bb: BbPluginApi) {
       idleTimer = null;
       if (commentaryTimer) clearTimeout(commentaryTimer);
       commentaryTimer = null;
+      clearTimeout(handshake);
+      gemini?.close();
+      for (const item of claimed.values()) for (const wake of item.wake.splice(0)) wake();
       liveTracker.close();
       const watching = watchers.get(threadId);
       watching?.delete(turnEvents);
@@ -1196,6 +931,12 @@ export default async function plugin(bb: BbPluginApi) {
       if (live) return respondLive();
       if (closed || !ready || responseActive || pendingTools.size) return;
       if (!toolOutputsUnanswered && !queuedUpdates.length) return;
+      if (gemini) {
+        const text = queuedUpdates.splice(0).map((item) => formatUpdate(item, false)).join("\n");
+        responseActive = true;
+        toUpstream(geminiText(text, true));
+        return;
+      }
       toolOutputsUnanswered = false;
       for (const item of queuedUpdates.splice(0)) {
         toUpstream({
@@ -1235,8 +976,9 @@ export default async function plugin(bb: BbPluginApi) {
         return;
       }
       if (activeLiveResponses.size > 0 || pendingFollowUp !== null || pendingTools.size > 0) return;
-      sendsAllowed = 0;
-      stopsAllowed = 0;
+      // Commentary cannot authorize another action on an old delegation.
+      // Speech still waiting for its first delegation remains eligible.
+      if (!undelegatedSpeech || !liveTracker.pending) sendsAllowed = stopsAllowed = 0;
       liveTracker.closeUser();
       for (const item of queuedUpdates.splice(0)) sendCommentary(formatUpdate(item, true), true);
     }
@@ -1251,6 +993,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (delegationId === undefined) return;
       pendingContinuations.delete(delegationId);
       const id = eventId();
+      followUpLocks.add(delegationId);
       pendingFollowUp = { eventId: id, delegationId };
       toUpstream({ type: "response.create", event_id: id });
     }
@@ -1269,24 +1012,25 @@ export default async function plugin(bb: BbPluginApi) {
       return spoke && !closed && allowed();
     }
 
-    async function runTool(name: string, args: Record<string, unknown>, delegationId: string): Promise<string> {
+    async function runTool(name: string, args: Record<string, unknown>, delegationId: string, valid = () => true): Promise<string> {
       const offset = live ? delegationOffsets.get(delegationId) : undefined;
       const cutoff = offset !== undefined ? offset + DELEGATION_SPEECH_SLACK_MS : undefined;
       switch (name) {
         case "send_to_agent": {
           const authorized = live ? await authorizeLive("send", delegationId) : sendsAllowed > 0;
-          if (closed) return "Session closed.";
+          if (closed || !valid()) return "Session closed.";
           if (!authorized || sendsAllowed <= 0) {
             return "Not sent: send at most one message per thing the user says, and only what the user asked for. Ask the user if they want it sent.";
           }
           let text: string;
+          let retry: Utterance[] = [];
           if (messageText === "rewritten") {
             text = typeof args.text === "string" ? args.text.trim() : "";
             if (!text) return "Error: text is required.";
             if (cutoff !== undefined && liveTracker.hasSpeechAfter(cutoff)) {
               liveTracker.discardAtOrBefore(cutoff);
             } else {
-            sendsAllowed -= 1;
+              sendsAllowed -= 1;
               liveTracker.discardPending();
             }
           } else if (live) {
@@ -1296,7 +1040,7 @@ export default async function plugin(bb: BbPluginApi) {
               acceptDelta:
                 cutoff !== undefined ? (startMs) => typeof startMs === "number" && startMs <= cutoff : undefined,
             });
-            if (closed) return "Session closed.";
+            if (closed || !valid()) return "Session closed.";
             if (sendsAllowed <= 0) return "Not sent: the user's turn was already handled.";
             if (!settled) {
               return "Not sent: the user is still speaking. Wait until they finish, then call send_to_agent again.";
@@ -1312,24 +1056,46 @@ export default async function plugin(bb: BbPluginApi) {
             const picked = utterances.slice(-count);
             if (!picked.length) return "Not sent: nothing the user said is waiting to be sent.";
             sendsAllowed -= 1;
-            await Promise.all(picked.map(whenTranscribed));
-            if (closed) return "Session closed.";
-            // Forwarded words never go out twice, even if this send fails.
-            for (const u of utterances.splice(0, utterances.indexOf(picked[picked.length - 1]) + 1)) settledItems.add(u.itemId);
+            // Claim before yielding, but keep late ASR addressable by item ID.
+            for (const u of utterances.splice(0)) settledItems.add(u.itemId);
+            for (const u of picked) claimed.set(u.itemId, u);
+            // Start all timers immediately but forward in speech order.
+            const transcripts = Promise.all(picked.map(whenTranscribed));
+            transcriptionQueue = Promise.all([transcriptionQueue, transcripts]).then(() => {});
+            await transcriptionQueue;
+            for (const u of picked) claimed.delete(u.itemId);
+            if (closed || !valid()) return "Session closed.";
+            retry = picked;
             text = picked
               .map((u) => u.text)
               .filter(Boolean)
               .join("\n");
             if (!text) return "Not sent: the user's words couldn't be transcribed. Ask them to say it again.";
           }
-          const { prefixMessages } = await loadSettings();
-          if (closed) return "Session closed.";
-          await bb.sdk.threads.send({
-            threadId,
-            mode: "auto",
-            input: [{ type: "text", text: (prefixMessages ? VOICE_PREFIX : "") + truncate(text, MAX_INSTRUCTION_CHARS), mentions: [] }],
-          });
-          awaitingResult = true;
+          let previous: { awaiting: boolean; settled: number; events: number } | undefined;
+          try {
+            const { prefixMessages } = await loadSettings();
+            if (closed || !valid()) return "Session closed.";
+            // The host can publish the entire turn before send resolves.
+            previous = { awaiting: awaitingResult, settled: settledSeq, events: turnEventSeq };
+            awaitingResult = true;
+            await bb.sdk.threads.send({
+              threadId,
+              mode: "auto",
+              input: [{ type: "text", text: (prefixMessages ? VOICE_PREFIX : "") + truncate(text, MAX_INSTRUCTION_CHARS), mentions: [] }],
+            });
+          } catch {
+            if (previous && previous.settled === settledSeq && previous.events === turnEventSeq) {
+              awaitingResult = previous.awaiting;
+            }
+            if (closed || !valid()) return "Session closed.";
+            if (retry.length && !utterances.length && !claimed.size && !gemini) {
+              utterances.push(...retry);
+              sendsAllowed = 1;
+            }
+            toBrowser({ type: "TOOL", name: "send_failed", detail: "Could not send to the agent. Please try again." });
+            return "Error: could not send to the agent. Ask the user to try again.";
+          }
           toBrowser({ type: "TOOL", name, detail: text });
           // The user may have answered the question since bb last said it was open.
           await recheckBlocked();
@@ -1338,9 +1104,13 @@ export default async function plugin(bb: BbPluginApi) {
             : "Sent to the agent. Briefly acknowledge the check, then wait for [bb update] before answering the project question. The result is pending; do not infer that context is missing.";
         }
         case "stop_agent": {
+          if (gemini) {
+            if (stopsAllowed <= 0) return "Not stopped: only stop once per request.";
+            stopsAllowed = 0;
+          }
           if (live) {
             const authorized = await authorizeLive("stop", delegationId);
-            if (closed) return "Session closed.";
+            if (closed || !valid()) return "Session closed.";
             if (!authorized || stopsAllowed <= 0) return "Not stopped: only stop the agent when the user asks you to.";
             if (cutoff !== undefined && liveTracker.hasSpeechAfter(cutoff)) {
               liveTracker.discardAtOrBefore(cutoff);
@@ -1349,7 +1119,7 @@ export default async function plugin(bb: BbPluginApi) {
               liveTracker.discardPending();
             }
           }
-          if (closed) return "Session closed.";
+          if (closed || !valid()) return "Session closed.";
           // threads.stop can deliver thread.idle before it returns, so stop
           // waiting for a result first: a turn the user stopped is not a turn
           // that finished, and its partial output is not a result to announce.
@@ -1424,7 +1194,7 @@ export default async function plugin(bb: BbPluginApi) {
           pendingContinuations.set(delegationId, (pendingContinuations.get(delegationId) ?? 0) + 1);
         } else {
           toUpstream({ type: "conversation.item.create", item: { type: "function_call_output", call_id: callId, output } });
-        toolOutputsUnanswered = true;
+          toolOutputsUnanswered = true;
         }
       })().finally(() => {
         pendingTools.delete(task);
@@ -1450,7 +1220,7 @@ export default async function plugin(bb: BbPluginApi) {
     /**
      * Providers that normalize server events (Vercel AI Gateway realtime) keep
      * the original OpenAI Realtime event in a `raw` field; OpenAI and
-     * OpenAI-protocol endpooints emit that event top-level. Either way this
+     * OpenAI-protocol endpoints emit that event top-level. Either way this
      * yields the OpenAI-shaped event the switch below handles.
      */
     function unwrapServerEvent(event: Record<string, unknown>): Record<string, unknown> {
@@ -1463,11 +1233,16 @@ export default async function plugin(bb: BbPluginApi) {
       const responseKey = typeof nestedResponseId === "string" ? nestedResponseId : "";
       switch (nested.type) {
         case "response.created": {
-          const isFollowUp = pendingFollowUp !== null && pendingFollowUp.delegationId === delegationId;
-          if (isFollowUp) pendingFollowUp = null;
+          const locked = followUpLocks.delete(delegationId);
+          // A newer user delegation can start before the older response
+          // finishes and requests a continuation. Only infer a follow-up
+          // for missing or unrecognized IDs, never for another user turn.
+          const isFollowUp = locked || (pendingFollowUp !== null && !delegationOffsets.has(delegationId));
+          // An older, superseded follow-up must not unlock the current one.
+          if (!locked || pendingFollowUp?.delegationId === delegationId) pendingFollowUp = null;
           const id = responseKey || delegationId || eventId();
           activeLiveResponses.set(id, { delegationId, isFollowUp });
-          if (delegationId) latestResponseByDelegation.set(delegationId, id);
+          latestResponseByDelegation.set(delegationId, id);
           break;
         }
         case "response.output_item.done": {
@@ -1477,7 +1252,7 @@ export default async function plugin(bb: BbPluginApi) {
           const currentResponse = currentId ? activeLiveResponses.get(currentId) : undefined;
           const inFollowUp = currentResponse
             ? currentResponse.isFollowUp
-            : pendingFollowUp?.delegationId === delegationId;
+            : followUpLocks.has(delegationId);
           if (!inFollowUp) {
             onFunctionCall(String(item.call_id), String(item.name), String(item.arguments ?? ""), delegationId);
             break;
@@ -1544,14 +1319,6 @@ export default async function plugin(bb: BbPluginApi) {
       if (closed && event.type !== "session.closed") return;
       const timing = { startMs: numberOrUndefined(event.start_ms), endMs: numberOrUndefined(event.end_ms) };
       switch (event.type) {
-        case "session.started":
-          if (!ready) {
-            ready = true;
-            toBrowser({ type: "READY", inputHz: SAMPLE_RATE, outputHz: SAMPLE_RATE });
-            toBrowser({ type: "AGENT_STATUS", status: blocked ? "waiting for you" : startStatus });
-            respondIfIdle();
-          }
-          break;
         case "session.closed":
           if (closeTimer) clearTimeout(closeTimer);
           closeTimer = null;
@@ -1575,6 +1342,7 @@ export default async function plugin(bb: BbPluginApi) {
           if (!result) break;
           lastActivity = Date.now();
           lastUserTranscriptAt = lastActivity;
+          undelegatedSpeech = true;
           if (result.started) {
             sendsAllowed = 1;
             stopsAllowed = 1;
@@ -1590,7 +1358,14 @@ export default async function plugin(bb: BbPluginApi) {
         case "session.delegation.created": {
           const delegation = (event.delegation ?? {}) as { id?: unknown };
           const offset = numberOrUndefined(event.offset_ms);
-          if (typeof delegation.id === "string" && offset !== undefined) delegationOffsets.set(delegation.id, offset);
+          if (typeof delegation.id === "string") {
+            if (pendingFollowUp && pendingFollowUp.delegationId !== delegation.id) {
+              pendingFollowUp = null;
+              respondLive();
+            }
+            delegationOffsets.set(delegation.id, offset);
+            undelegatedSpeech = offset !== undefined && liveTracker.hasSpeechAfter(offset + DELEGATION_SPEECH_SLACK_MS);
+          }
           break;
         }
         case "session.commentary.appended":
@@ -1606,20 +1381,17 @@ export default async function plugin(bb: BbPluginApi) {
           break;
         case "error": {
           const error = (event.error ?? {}) as { message?: string; code?: string; client_event_id?: string };
-          bb.log.warn(`voice session ${threadId}: live error ${error.code ?? ""} ${error.message ?? ""}`);
           if (error.client_event_id && pendingCommentaries.delete(error.client_event_id)) {
             sendCommentary(COMMENTARY_FALLBACK, false);
           } else if (error.client_event_id && error.client_event_id === pendingFollowUp?.eventId) {
             const { delegationId } = pendingFollowUp;
             pendingFollowUp = null;
+            followUpLocks.delete(delegationId);
             pendingContinuations.delete(delegationId);
             followUpRefusals.delete(delegationId);
             sendCommentary(FOLLOW_UP_FALLBACK, false);
             respondLive();
-          }
-          if (!ready || error.code === "responses_validation_failed") {
-            fail(new Error(error.message ?? "GPT-Live session error"));
-          }
+          } else if (error.code !== "rate_limit" && error.code !== "too_long") fail(new Error("GPT-Live session error"));
           break;
         }
       }
@@ -1630,23 +1402,13 @@ export default async function plugin(bb: BbPluginApi) {
       switch (event.type) {
         case "session.created":
           break;
-        case "session.updated":
-          if (!ready) {
-            ready = true;
-            // Thread context as a data item (no response, so nothing can act on it).
-            toUpstream({
-              type: "conversation.item.create",
-              item: { type: "message", role: "user", content: [{ type: "input_text", text: startContext }] },
-            });
-            toBrowser({ type: "READY", inputHz: SAMPLE_RATE, outputHz: SAMPLE_RATE });
-            toBrowser({ type: "AGENT_STATUS", status: blocked ? "waiting for you" : startStatus });
-            respondIfIdle();
-          }
-          break;
         case "response.created":
           responseActive = true;
           break;
         case "response.done":
+          if ((event.response as { status?: string } | undefined)?.status === "failed") {
+            return fail(new Error("Realtime response failed. Start a new voice chat."));
+          }
           lastActivity = Date.now();
           responseActive = false;
           pendingCreateId = null;
@@ -1682,9 +1444,7 @@ export default async function plugin(bb: BbPluginApi) {
           break;
         case "error": {
           const error = (event.error ?? {}) as { message?: string; code?: string; event_id?: string };
-          // Races like cancelling a finished response are harmless; only an
-          // error before the session is configured is fatal.
-          bb.log.warn(`voice session ${threadId}: realtime error ${error.code ?? ""} ${error.message ?? ""}`);
+          // Preserve recoverable response.create races; other errors end the session.
           if (error.event_id && error.event_id === pendingCreateId) {
             // Our response.create was refused, so no response.done answers it
             // and the reply is still owed. If it lost a race with a response
@@ -1693,8 +1453,9 @@ export default async function plugin(bb: BbPluginApi) {
             pendingCreateId = null;
             toolOutputsUnanswered = true;
             if (error.code !== "conversation_already_has_active_response") responseActive = false;
+          } else if (error.code !== "response_cancel_not_active" && error.code !== "conversation_already_has_active_response") {
+            fail(new Error("Realtime session error"));
           }
-          if (!ready) fail(new Error(error.message ?? "Realtime session error"));
           break;
         }
       }
@@ -1703,111 +1464,155 @@ export default async function plugin(bb: BbPluginApi) {
     let startContext = "";
     let startStatus = "idle";
 
+    function startGemini() {
+      return new GeminiSession({
+        send: toUpstream, browser: toBrowser,
+        active(value) {
+          lastActivity = Date.now();
+          responseActive = value;
+          if (!value) respondIfIdle();
+        },
+        speech(id, text) {
+          transcribed(id, text);
+          sendsAllowed = stopsAllowed = 1;
+        },
+        tool: (name, args, valid) => runTool(name, args, "", valid),
+      });
+    }
+
     function connect(
-      connection: RealtimeConnection & { source: string },
-      voice: string,
-      transcribeModel: string,
+      connection: Connection,
+      current: VoiceSettings,
+      picks: VoiceModelSelection,
       delegation: DelegationChoice,
-      canRetry: boolean,
+      next: (refresh: boolean) => void,
     ) {
+      const { voice } = current;
+      const transcribeModel = picks.transcribeModel;
       live = connection.protocol === "openai-live";
-      bb.log.info(`voice session ${threadId}: ${connection.source} connection${connection.model ? ` (${connection.model})` : ""}`);
+      gemini = connection.protocol === "gemini-live" ? startGemini() : null;
+      bb.log.info(`voice session ${threadId}: ${connection.source} (${connection.protocol})`);
       // Node's WebSocket (undici) takes headers in its init object.
       const socket = new WebSocket(connection.url, { headers: connection.headers } as unknown as string[]);
+      socket.binaryType = "arraybuffer";
       upstream = socket;
-      socket.onopen = () =>
-        toUpstream(
-          live
-            ? {
-                type: "session.start",
-                event_id: "start_1",
-                session: {
-                  model: connection.model,
-                  instructions: liveConversationInstructions(),
-                  // Thread context is data, so it goes in the input and never in the instructions.
-                  input: [{ type: "message", role: "user", content: [{ type: "input_text", text: startContext }] }],
-                  audio: {
-                    format: { type: "audio/pcm", rate: SAMPLE_RATE },
-                    output: { voice },
-                  },
-                  delegation: {
-                    type: "responses",
-                    responses: {
-                      model: delegation.model,
-                      instructions: liveBackendInstructions(messageText),
-                      tools: [messageText === "rewritten" ? SEND_REWRITTEN : LIVE_SEND_VERBATIM, ...AGENT_TOOLS],
-                      tool_choice: "auto",
-                      parallel_tool_calls: false,
-                      ...(delegation.reasoningEffort ? { reasoning: { effort: delegation.reasoningEffort } } : {}),
-                    },
-                  },
-                },
-              }
-            : {
-          type: "session.update",
-          session: {
-            type: "realtime",
-            instructions: sessionInstructions(messageText),
-            output_modalities: ["audio"],
-            audio: {
-              input: {
-                format: { type: "audio/pcm", rate: SAMPLE_RATE },
-                      ...(transcribeModel ? { transcription: { model: transcribeModel } } : {}),
-                turn_detection: { type: "semantic_vad", create_response: true, interrupt_response: true },
-              },
-              output: { format: { type: "audio/pcm", rate: SAMPLE_RATE }, voice },
-            },
-            tools: [messageText === "rewritten" ? SEND_REWRITTEN : SEND_VERBATIM, ...AGENT_TOOLS],
-            tool_choice: "auto",
-          },
-        });
-      // A connection plugin's cached credential can be revoked; if the
-      // handshake fails before the session starts, ask it once for a fresh one.
-      const retry = () => {
-        if (!canRetry || ready || closed || upstream !== socket) return false;
+      const failed = (refresh = false) => {
+        if (closed || upstream !== socket) return;
+        if (ready) return fail(new Error("Voice connection ended. Start a new voice chat."));
+        clearTimeout(handshake);
         upstream = null;
-        resolveConnection(true)
-          .then(async (fresh) => {
-            const delegation = await resolveDelegation(fresh, pickedDelegationModel);
-            if (!closed) connect(fresh, voice, transcribeModel, delegation, false);
-          })
-          .catch(fail);
-        return true;
+        gemini?.close();
+        try { socket.close(); } catch { /* already closed */ }
+        next(refresh);
       };
-      socket.onerror = () => {
-        if (upstream !== socket || closed || retry()) return;
-        fail(new Error("Voice connection failed"));
-      };
-      socket.onclose = (event) => {
-        if (upstream !== socket || retry()) return;
-        if (closeTimer) clearTimeout(closeTimer);
-        if (!closed && event.code !== 1000) toBrowser({ type: "ERROR", message: `Voice connection closed (${event.code}${event.reason ? `: ${event.reason}` : ""})` });
-        shutdown();
-      };
-      socket.onmessage = async (event) => {
-        if (upstream !== socket) return;
-        const raw = typeof event.data === "string" ? event.data : await (event.data as Blob).text();
+      handshake = setTimeout(failed, 10000);
+      handshake.unref?.();
+      socket.onopen = () => {
+        if (closed || upstream !== socket) return;
         try {
+          if (gemini) return toUpstream(geminiSetup(
+            connection.model!, current.geminiVoice ?? GEMINI_VOICES[0], sessionInstructions(messageText),
+            [messageText === "rewritten" ? SEND_REWRITTEN : SEND_VERBATIM, ...AGENT_TOOLS],
+          ));
+          if (live) return toUpstream({
+            type: "session.start",
+            event_id: "start_1",
+            session: {
+              model: connection.model,
+              instructions: liveConversationInstructions(),
+              // Thread context is data, never part of the instructions.
+              input: [{ type: "message", role: "user", content: [{ type: "input_text", text: startContext }] }],
+              audio: { format: { type: "audio/pcm", rate: SAMPLE_RATE }, output: { voice } },
+              delegation: {
+                type: "responses",
+                responses: {
+                  model: delegation.model,
+                  instructions: liveBackendInstructions(messageText),
+                  tools: [messageText === "rewritten" ? SEND_REWRITTEN : LIVE_SEND_VERBATIM, ...AGENT_TOOLS],
+                  tool_choice: "auto",
+                  parallel_tool_calls: false,
+                  ...(delegation.reasoningEffort ? { reasoning: { effort: delegation.reasoningEffort } } : {}),
+                },
+              },
+            },
+          });
+          toUpstream({
+            type: "session.update",
+            session: {
+              type: "realtime",
+              instructions: sessionInstructions(messageText),
+              output_modalities: ["audio"],
+              audio: {
+                input: {
+                  format: { type: "audio/pcm", rate: SAMPLE_RATE },
+                  ...(transcribeModel ? { transcription: { model: transcribeModel } } : {}),
+                  turn_detection: { type: "semantic_vad", create_response: true, interrupt_response: true },
+                },
+                output: { format: { type: "audio/pcm", rate: SAMPLE_RATE }, voice },
+              },
+              tools: [messageText === "rewritten" ? SEND_REWRITTEN : SEND_VERBATIM, ...AGENT_TOOLS],
+              tool_choice: "auto",
+            },
+          });
+        } catch { failed(); }
+      };
+      socket.onerror = () => failed(true);
+      socket.onclose = () => {
+        if (upstream !== socket) return;
+        if (closeTimer) clearTimeout(closeTimer);
+        failed(true);
+      };
+      socket.onmessage = (event) => {
+        if (upstream !== socket || (closed && !live)) return;
+        try {
+          const raw = typeof event.data === "string" ? event.data : new TextDecoder().decode(event.data);
           const parsed = JSON.parse(raw) as Record<string, unknown>;
-          onUpstreamEvent(live ? parsed : unwrapServerEvent(parsed));
-        } catch (error) {
-          bb.log.warn(`voice session ${threadId}: bad event: ${String(error)}`);
-        }
+          const message = live || gemini ? parsed : unwrapServerEvent(parsed);
+          if (closed) {
+            if (message.type === "session.closed") onLiveEvent(message);
+            return;
+          }
+          if (!ready) {
+            if (message.error || message.type === "error") return failed(true);
+            if (message.type === "session.closed" || message.goAway) return failed();
+            const configured = gemini ? Boolean(message.setupComplete) : message.type === (live ? "session.started" : "session.updated");
+            if (!configured) return; // No audio, tools or provider state before setup acknowledgement.
+            clearTimeout(handshake);
+            ready = true;
+            if (lastFailure) {
+              lastFailure = undefined;
+              announceSettings();
+            }
+            if (gemini) toUpstream(geminiText(startContext, false));
+            else if (!live) toUpstream({
+              type: "conversation.item.create",
+              item: { type: "message", role: "user", content: [{ type: "input_text", text: startContext }] },
+            });
+            toBrowser({ type: "READY", inputHz: gemini ? GEMINI_INPUT_HZ : SAMPLE_RATE, outputHz: SAMPLE_RATE });
+            if (!turnEventSeq) toBrowser({ type: "AGENT_STATUS", status: blocked ? "waiting for you" : startStatus });
+            respondIfIdle();
+            return;
+          }
+          if (gemini) {
+            if (message.error || message.type === "error") return failed();
+            gemini.receive(message);
+          } else if (message.type === "session.closed") failed();
+          else onUpstreamEvent(message);
+        } catch { failed(); }
       };
     }
 
     /** GPT-Live delegates to a Responses model, taken from the live catalog unless the user picked one. */
     async function resolveDelegation(
-      connection: RealtimeConnection & { source: string },
+      connection: Connection,
       picked: string,
     ): Promise<DelegationChoice> {
       if (connection.protocol !== "openai-live") return { model: "" };
       // The OpenAI /v1/models list has no reasoning data, so a picked model needs no lookup there.
-      if (picked && connection.source === "api-key") return { model: picked };
+      if (picked && connection.source === "openai-api-key") return { model: picked };
       let models: VoiceModelOption[] = [];
       try {
-        const sourceOverride = connection.source === "api-key" ? "openai-api-key" : "plugin";
-        models = (await listLiveModels("delegation", false, sourceOverride)).models;
+        models = (await provider.list(connection.source, "delegation")).models;
       } catch (error) {
         if (!picked) {
           const message = error instanceof Error ? error.message : String(error);
@@ -1830,30 +1635,61 @@ export default async function plugin(bb: BbPluginApi) {
       // Watch first, so a turn that changes state while we load isn't missed.
       if (!watchers.has(threadId)) watchers.set(threadId, new Set());
       watchers.get(threadId)!.add(turnEvents);
+      // Capture a settlement even if the initial snapshot still says active.
+      awaitingResult = true;
       const thread = await bb.sdk.threads.get({ threadId });
-      if (thread.status === "active" || thread.status === "starting") awaitingResult = true;
-      if (await hasPendingInteraction(threadId)) blocked = true;
-      startStatus = thread.status;
-      const { output } = await bb.sdk.threads.output({ threadId });
-      const [connection, current, modelSelection] = await Promise.all([
-        resolveConnection(),
-        loadSettings(),
-        loadModelSelection(),
-      ]);
-      pickedDelegationModel = modelSelection.delegationModel;
-      const delegation = await resolveDelegation(connection, pickedDelegationModel);
       if (closed) return;
-      messageText = current.messageText === "rewritten" ? "rewritten" : "verbatim";
+      if (!turnEventSeq) {
+        awaitingResult = thread.status === "active" || thread.status === "starting";
+        startStatus = thread.status;
+      }
+      const pending = await hasPendingInteraction(threadId);
+      if (!turnEventSeq) blocked = pending;
+      const { output } = await bb.sdk.threads.output({ threadId });
+      const [current, stored] = await Promise.all([loadSettings(), loadStoredModelSelection()]);
+      const picks = { ...withDefaultModels(stored), preferredFamily: stored.preferredFamily };
+      const mode = current.connection;
+      const plugins = mode === "openai-api-key" || mode === "gemini-api-key" ? [] : await provider.discover();
+      const remaining = candidates(mode, plugins);
+      if (closed) return;
+      messageText = current.messageText;
       startContext = contextUpdate(thread.title ?? thread.titleFallback ?? "Untitled", output);
-      endActiveSession?.();
-      endActiveSession = shutdown;
-      connect(
-        connection,
-        current.voice,
-        modelSelection.transcribeModel,
-        delegation,
-        connection.source.startsWith("plugin"),
-      );
+
+      let attempted: Candidate | undefined;
+      let delegationFailed = false;
+      async function attempt(retry?: Candidate): Promise<void> {
+        if (closed || ready) return;
+        const source = retry ?? remaining.shift();
+        if (!source) {
+          const step = !attempted ? setupStep(mode) : delegationFailed
+            ? "Pick a delegation model in Voice Mode settings."
+            : attempted.startsWith("plugin:") ? "Check the voice connector’s settings in bb."
+            : `Check your ${attempted === "gemini-api-key" ? "Gemini" : "OpenAI"} key in Voice Mode settings.`;
+          lastFailure = attempted ? { mode, step } : undefined;
+          announceSettings();
+          return fail(new Error(step));
+        }
+        try {
+          const connection = await bounded((signal) => provider.resolve(source, picks, Boolean(retry), signal));
+          if (closed) return;
+          if (!connection) return attempt();
+          attempted = source;
+          delegationFailed = false;
+          const delegation = await bounded(() => resolveDelegation(connection, picks.delegationModel));
+          if (closed) return;
+          connect(connection, current, picks, delegation, (refresh) => {
+            // Preserve one credential refresh for the last plugin. If there is
+            // another connector waiting, try it first rather than stalling it.
+            const refreshHere = refresh && !retry && source.startsWith("plugin:") && !remaining[0]?.startsWith("plugin:");
+            void attempt(refreshHere ? source : undefined);
+          });
+        } catch (error) {
+          attempted = source;
+          delegationFailed = error instanceof Error && error.name === "NeedsConfigurationError";
+          return attempt();
+        }
+      }
+      await attempt();
     }
 
     return {
@@ -1865,6 +1701,8 @@ export default async function plugin(bb: BbPluginApi) {
         idleTimer.unref?.();
         bb.log.debug(`voice session ${threadId}: websocket opened`);
         if (!/^thr_[a-z0-9]+$/u.test(threadId)) return fail(new Error("Missing or invalid threadId"));
+        endActiveSession?.();
+        endActiveSession = shutdown;
         start().catch(fail);
       },
       onMessage(_socket, data) {
@@ -1879,7 +1717,7 @@ export default async function plugin(bb: BbPluginApi) {
           if (message.base64Data.length > MAX_AUDIO_FRAME) return;
           if (ready && !closed) {
             toUpstream(
-              live
+              gemini ? geminiAudio(message.base64Data) : live
                 ? { type: "session.input_audio.append", audio: message.base64Data }
                 : { type: "input_audio_buffer.append", audio: message.base64Data },
             );

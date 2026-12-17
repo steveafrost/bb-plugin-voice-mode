@@ -93,6 +93,23 @@ afterEach(() => {
 });
 
 describe("model lists follow the connection settings", () => {
+  it("defaults to the connector model and explains when overrides apply", async () => {
+    await render();
+    await answerSelection(0);
+    await answerLoad(0, "gpt-realtime");
+    const select = container.querySelector<HTMLSelectElement>("#vm-realtime-model")!;
+    expect(select.selectedOptions[0]?.textContent).toBe("Connection default");
+    expect(container.textContent).toContain("Overrides the connection plugin default when supported.");
+  });
+
+  it("keeps default advanced overrides folded after loading", async () => {
+    await render();
+    await answerSelection(0);
+    await answerLoad(0, "gpt-realtime");
+    expect(advancedOpen()).toBe(false);
+    expect(container.querySelector("#vm-delegation-model")).toBeNull();
+    expect(container.querySelector("#vm-transcribe-model")).toBeNull();
+  });
   it("loads once on mount, and not again when the page re-renders", async () => {
     await render();
     expect(callsTo("modelSettings.get")).toHaveLength(1);
@@ -126,6 +143,7 @@ describe("model lists follow the connection settings", () => {
     await render();
     await answerSelection(0);
     await failLoad(0, "No connection plugin installed.");
+    await act(async () => callsTo("settings.get")[0]!.resolve({ connection: "openai-api-key", hasOpenaiApiKey: true }));
     expect(errors()).toEqual(["No connection plugin installed."]);
     expect(realtimeOptions()).toEqual([""]);
     expect(advancedOpen()).toBe(false);
@@ -207,6 +225,7 @@ describe("a failed read of the saved choices", () => {
   it("shows beside a list error instead of replacing it or being replaced", async () => {
     await render();
     await failLoad(0, "OpenAI rejected the API key.");
+    await act(async () => callsTo("settings.get")[0]!.reject(new Error("Unavailable")));
     await failSelection(0, "bb server is restarting.");
     expect(errors()).toHaveLength(2);
     expect(errors()[0]).toMatch(/bb server is restarting/);
@@ -343,7 +362,7 @@ describe("advanced model overrides", () => {
   it("stays closed while the lists are still loading", async () => {
     await render();
     await answerSelection(0);
-    expect(advancedOpen()).toBe(false);
+    expect(advanced()).toBeUndefined();
   });
 
   it("says which override the chosen realtime model ignores", async () => {
@@ -368,4 +387,37 @@ describe("advanced model overrides", () => {
     await choose("vm-delegation-model", "gpt-5-mini");
     expect(callsTo("modelSettings.set").map((call) => call.input)).toEqual([{ delegationModel: "gpt-5-mini" }]);
   });
+});
+
+it("isolates the Gemini picker and drops stale OpenAI overrides on a provider change", async () => {
+  await render();
+  await answerSelection(0, { ...SELECTION, realtimeModel: "gpt-realtime", delegationModel: "gpt-5-mini" });
+  await answerLoad(0, "gpt-realtime");
+  await connectionChanged();
+  const id = "gemini-3.1-flash-live-preview";
+  await act(async () => {
+    for (const call of load(1)) call.resolve({ family: "gemini", models: call.input.scope === "realtime"
+      ? [{ id, name: id, vendor: "google", api: "gemini-live" }] : [] });
+  });
+  expect(container.textContent).not.toMatch(/gpt-|Advanced model overrides/);
+  const picker = container.querySelector<HTMLSelectElement>("#vm-gemini-model")!;
+  await act(async () => {
+    picker.value = id;
+    picker.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(callsTo("modelSettings.set")[0]?.input).toEqual({ geminiModel: id });
+});
+
+it("never re-adds incompatible Gemini models from a stale catalog or selection", async () => {
+  await render();
+  const ids = ["gemini-live-duplex-1", "gemini-4-live-translate", "gemini-transcribe-live-1", "gemini-4-live"];
+  await answerSelection(0, { ...SELECTION, geminiModel: ids[0] });
+  await act(async () => {
+    for (const call of load(0)) call.resolve({ family: "gemini", models: call.input.scope === "realtime"
+      ? ids.map((id) => ({ id, name: id, vendor: "google", api: "gemini-live" })) : [] });
+  });
+  const picker = container.querySelector<HTMLSelectElement>("#vm-gemini-model")!;
+  expect(Array.from(picker.options, (option) => option.value)).toEqual(["", "gemini-4-live"]);
+  expect(picker.value).toBe("");
+  expect(callsTo("modelSettings.set")).toHaveLength(0);
 });

@@ -29,24 +29,11 @@ export const PLUGINS: readonly ConnectionPlugin[] = [
     docsUrl: "https://github.com/steveafrost/bb-plugin-realtime-gateway",
     docsLabel: "github.com/steveafrost/bb-plugin-realtime-gateway",
   },
-  {
-    name: "ChatGPT Realtime Connection",
-    note: "codex-realtime, by gpambrozio",
-    summary:
-      "Uses your ChatGPT subscription through the token saved by codex login.",
-    commands: [
-      "bb plugin install 'git:github.com/gpambrozio/bb-plugins@codex-realtime/v0.1.0' --plugin codex-realtime",
-    ],
-    docsUrl: "https://github.com/gpambrozio/bb-plugins/tree/main/codex-realtime",
-    docsLabel: "github.com/gpambrozio/bb-plugins/tree/main/codex-realtime",
-    caveat:
-      "Community plugin. OpenAI doesn’t document this use of the token, so it may stop working.",
-  },
 ];
 
 /** What the settings page says when more than one connection plugin could answer. */
 export const MULTIPLE_PLUGINS_NOTE =
-  "The first plugin detected handles the session.";
+  "Choose a specific plugin to prevent automatic fallback.";
 
 const COPIED_MS = 1500;
 

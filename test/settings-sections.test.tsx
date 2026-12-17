@@ -33,6 +33,7 @@ const snapshot = (overrides: Partial<VoiceSettingsSnapshot> = {}): VoiceSettings
   messageText: "verbatim",
   prefixMessages: false,
   hasOpenaiApiKey: false,
+  hasGeminiApiKey: false,
   secretStorageMode: "file",
   detectedPlugins: [],
   ...overrides,
@@ -217,7 +218,7 @@ describe("Connection", () => {
       ],
       [
         "the first of several plugins",
-        snapshot({ connection: "plugin", detectedPlugins: [...PROXY, { pluginId: "realtime-gateway" }] }),
+        snapshot({ connection: "auto", detectedPlugins: [...PROXY, { pluginId: "realtime-gateway" }] }),
         "ok",
         "Plugin detected: proxy-ai",
         MULTIPLE_PLUGINS_NOTE,
@@ -241,21 +242,21 @@ describe("Connection", () => {
         snapshot(),
         "warn",
         "Not configured",
-        "Install a connection plugin or add an OpenAI API key.",
+        "Add an OpenAI or Gemini API key in Voice Mode settings.",
       ],
       [
         "no plugin in plugin-only mode, key or not",
         snapshot({ connection: "plugin", hasOpenaiApiKey: true }),
         "warn",
         "Not configured",
-        "Install a connection plugin to start voice chats.",
+        "Enable a realtime connection plugin in bb settings.",
       ],
       [
         "no key in key-only mode, plugin or not",
         snapshot({ connection: "openai-api-key", detectedPlugins: PROXY }),
         "warn",
         "Not configured",
-        "Add an OpenAI API key to start voice chats.",
+        "Add an OpenAI API key in Voice Mode settings.",
       ],
     ])("reports %s", async (_name, values, tone, label, detail) => {
       expect(connectionStatus(values)).toEqual({ tone, label, detail });
@@ -267,19 +268,21 @@ describe("Connection", () => {
   });
 
   describe("connection mode", () => {
-    it("offers the three modes in plain words, with a line about the one chosen", async () => {
+    it("offers every mode and connector in plain words, with a line about the one chosen", async () => {
       await mount(snapshot({ detectedPlugins: PROXY }));
       expect(Array.from(select("vm-connection").options).map((option) => [option.value, option.textContent])).toEqual([
         ["auto", "Automatic"],
         ["plugin", "Connection plugin only"],
         ["openai-api-key", "OpenAI API key"],
+        ["gemini-api-key", "Gemini API key"],
+        ["plugin:proxy-ai", "proxy-ai"],
       ]);
       const hint = document.getElementById(select("vm-connection").getAttribute("aria-describedby")!)!;
-      expect(hint.textContent).toBe("Uses your saved OpenAI key if no plugin responds successfully.");
+      expect(hint.textContent).toBe("Tries plugins in order, then saved OpenAI and Gemini keys. Only switches before audio starts.");
 
       await choose("vm-connection", "plugin");
       expect(callsTo("settings.set").map((call) => call.input)).toEqual([{ connection: "plugin" }]);
-      expect(hint.textContent).toBe("Never uses your OpenAI key.");
+      expect(hint.textContent).toBe("Uses only the first detected plugin. Never uses saved keys.");
 
       await answer("settings.set", 0, snapshot({ connection: "plugin", detectedPlugins: PROXY }));
       await choose("vm-connection", "openai-api-key");
@@ -548,5 +551,49 @@ describe("Connection", () => {
       await click(copy);
       expect(copy.textContent).toBe("Copy");
     });
+  });
+});
+
+describe("Gemini and pinned connections", () => {
+  it("saves a Gemini key only to its own password RPC", async () => {
+    await act(async () => root.render(<VoiceConnectionSettings />));
+    await answer("settings.get", 0, snapshot({ connection: "gemini-api-key", family: "gemini" }));
+    expect(keyInput()).toBeNull();
+    const input = container.querySelector<HTMLInputElement>("#vm-gemini-api-key")!;
+    expect(input.type).toBe("password");
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "test-value");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click(button("Save")!);
+    expect(callsTo("geminiApiKey.set")[0]?.input).toEqual({ apiKey: "test-value" });
+    expect(callsTo("apiKey.set")).toHaveLength(0);
+    await answer("geminiApiKey.set", 0, { hasGeminiApiKey: true });
+    expect(input.value).toBe("");
+    expect(text()).toContain("Gemini API key configured");
+    await click(button("Remove")!);
+    expect(callsTo("geminiApiKey.set")[1]?.input).toEqual({ apiKey: null });
+  });
+
+  it("shows only a Gemini voice on a known Gemini connector", async () => {
+    await act(async () => root.render(<VoiceBehaviorSettings />));
+    await answer("settings.get", 0, snapshot({ connection: "plugin:proxy-ai", family: "gemini", detectedPlugins: PROXY }));
+    expect(select("vm-voice")).toBeNull();
+    expect(select("vm-gemini-voice").value).toBe("Kore");
+    await choose("vm-gemini-voice", "Aoede");
+    expect(callsTo("settings.set")[0]?.input).toEqual({ geminiVoice: "Aoede" });
+  });
+
+  it("keeps an unavailable selection visible and shows server failure guidance instead of a green badge", async () => {
+    await act(async () => root.render(<VoiceConnectionSettings />));
+    const nextStep = "Enable other in bb settings.";
+    await answer("settings.get", 0, snapshot({ connection: "plugin:other", detectedPlugins: PROXY, nextStep }));
+    expect(select("vm-connection").value).toBe("plugin:other");
+    expect(text()).toContain(nextStep);
+    await choose("vm-connection", "plugin:proxy-ai");
+    expect(callsTo("settings.set")[0]?.input).toEqual({ connection: "plugin:proxy-ai" });
+    await answer("settings.set", 0, snapshot({ connection: "plugin:proxy-ai", detectedPlugins: PROXY, nextStep: "Choose another connection." }));
+    expect(container.querySelector('[role="status"]')!.textContent).toContain("Choose another connection.");
+    expect(text()).not.toContain("Plugin detected");
   });
 });

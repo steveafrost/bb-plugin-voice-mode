@@ -15,30 +15,9 @@ vi.mock("@get-bb/plugin-sdk/app", () => ({
 describe("model settings before the live catalog loads", () => {
   const html = renderToStaticMarkup(<VoiceModeModelSettings />);
 
-  const optionsOf = (id: string) => {
-    const select = new RegExp(`<select id="${id}"[^>]*>(.*?)</select>`, "s").exec(html)?.[1] ?? "";
-    return [...select.matchAll(/<option value="([^"]*)"( selected="")?>([^<]*)<\/option>/g)].map((m) => ({
-      value: m[1],
-      selected: m[2] !== undefined,
-      label: m[3],
-    }));
-  };
-
-  it("defaults the realtime picker to the connection's own model", () => {
-    expect(optionsOf("vm-realtime-model")).toEqual([
-      { value: "", selected: true, label: "Connection default (gpt-realtime-2)" },
-    ]);
-  });
-
-  it("explains that a picked realtime model overrides the connection default when supported", () => {
-    expect(html).toContain("Realtime voice model");
-    expect(html).toContain("Overrides the connection plugin default when supported.");
-  });
-
-  it("keeps the two overrides folded away while they are on their defaults", () => {
-    expect(html).toMatch(/<button[^>]*aria-expanded="false"[^>]*>.*Advanced model overrides.*Using defaults/s);
-    expect(html).not.toContain("vm-transcribe-model");
-    expect(html).not.toContain("vm-delegation-model");
+  it("does not guess a provider before loading the catalog", () => {
+    expect(html).not.toContain("<select");
+    expect(html).not.toContain("Advanced model overrides");
   });
 
   it("says the lists are loading, with Refresh disabled", () => {
@@ -220,6 +199,6 @@ describe("VoiceModelSelectRow grouping and latestModelsOnly", () => {
     const runtimeImports = [...src.matchAll(/^import\s+(type\s+)?(?:[^;]*?\s+from\s+)?"([^"]+)";/gms)]
       .filter((m) => !m[1])
       .map((m) => m[2]);
-    expect(runtimeImports).toEqual(["react", "@get-bb/plugin-sdk/app", "./connection-plugins"]);
+    expect(runtimeImports).toEqual(["react", "@get-bb/plugin-sdk/app", "./connection-plugins", "./voice-options"]);
   });
 });

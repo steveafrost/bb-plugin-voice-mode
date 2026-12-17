@@ -17,9 +17,10 @@ export interface VoiceState {
   muted: boolean;
   caption: string;
   agentStatus: string | null;
+  notice?: "send_failed" | "send_to_agent" | "stop_agent" | null;
 }
 
-const OFF: VoiceState = { phase: "off", muted: false, caption: "", agentStatus: null };
+const OFF: VoiceState = { phase: "off", muted: false, caption: "", agentStatus: null, notice: null };
 
 export const isLive = (phase: Phase) => phase === "connecting" || phase === "listening" || phase === "speaking";
 
@@ -29,6 +30,10 @@ function sessionUrl(threadId: string): string {
   url.searchParams.set("threadId", threadId);
   return url.toString();
 }
+
+// getUserMedia cannot be aborted. Stop can finish while permission is
+// pending, but a later READY must let the stale stream drain first.
+let openingMic: Promise<void> | null = null;
 
 export class VoiceSession {
   state: VoiceState = OFF;
@@ -108,8 +113,12 @@ export class VoiceSession {
     this.teardown = null;
     // A teardown already under way (another stop(), or the server ended the
     // session) has taken `teardown`; wait for that one instead of returning early.
-    if (run) await run();
-    else await this.stopping;
+    try {
+      if (run) await run();
+      else await this.stopping;
+    } finally {
+      if (!this.owner) this.dismissError();
+    }
   }
 
   async start() {
@@ -119,18 +128,30 @@ export class VoiceSession {
     if (this.owner) return;
     const run = ++this.runs;
     this.owner = run;
-    for (const other of sessions.values()) if (other !== this) await other.stop();
-    // This session's previous run may still be letting go of the mic and its player.
-    await this.stopping;
-    if (this.owner !== run) return;
-    if (this.errorTimer) clearTimeout(this.errorTimer);
-    this.errorTimer = null;
-    this.set({ phase: "connecting", caption: "", agentStatus: null, muted: false });
-    const ws = new WebSocket(sessionUrl(this.threadId));
+    let ws: WebSocket;
+    try {
+      for (const other of sessions.values()) {
+        if (this.owner !== run) return;
+        if (other !== this) await other.stop();
+      }
+      await this.stopping;
+      if (this.owner !== run) return;
+      this.dismissError();
+      this.set({ ...OFF, phase: "connecting" });
+      ws = new WebSocket(sessionUrl(this.threadId));
+    } catch {
+      if (this.owner === run) {
+        this.owner = 0;
+        this.set({ ...OFF, phase: "error", caption: "Could not start Voice Mode. Try again." });
+        this.errorTimer = setTimeout(() => this.dismissError(), ERROR_DISMISS_MS);
+      }
+      return;
+    }
     let stopMic: (() => Promise<void>) | null = null;
     let player: Player | null = null;
     let ended = false;
     let readyReceived = false;
+    let errorFallback: ReturnType<typeof setTimeout> | undefined;
     let bargeInActive = false;
     let quietChunks = 0;
     const send = (message: BrowserToServer) => {
@@ -155,39 +176,43 @@ export class VoiceSession {
     };
     const release = async (next: Phase) => {
       ended = true;
+      clearTimeout(errorFallback);
       bargeInActive = false;
       quietChunks = 0;
       // Give up only what this run owns; a newer run may hold the session by now.
       if (this.owner === run) this.owner = 0;
       if (this.teardown === teardown) this.teardown = null;
-      send({ type: "END" });
-      ws.close();
-      const closePlayer = player?.close();
-      if (this.player === player) this.player = null;
-      await stopMic?.();
-      await closePlayer;
-      // A restart that claimed the session during the awaits above owns the
-      // state now. One that was cancelled while it waited does not: then this
-      // run still has to put the phase back, or the pill stays up with no session.
-      if (this.owner) return;
-      this.micLevel = 0;
-      this.set({ phase: next, muted: false, ...(next === "off" ? { caption: "" } : {}) });
-      if (next === "error") this.errorTimer = setTimeout(() => this.dismissError(), ERROR_DISMISS_MS);
+      try {
+        try { send({ type: "END" }); } finally { ws.close(); }
+      } finally {
+        if (this.player === player) this.player = null;
+        try {
+          const results = await Promise.allSettled([stopMic?.(), player?.close()]);
+          for (const result of results) if (result.status === "rejected") throw result.reason;
+        } finally {
+          if (!this.owner) {
+            this.micLevel = 0;
+            this.set(next === "off" ? OFF : { phase: next, muted: false });
+            if (next === "error") this.errorTimer = setTimeout(() => this.dismissError(), ERROR_DISMISS_MS);
+          }
+        }
+      }
     };
     const teardown = () => cleanup("off");
     this.teardown = teardown;
 
-    ws.onmessage = async (event) => {
-      if (ended) return;
-      const message = JSON.parse(String(event.data)) as ServerToBrowser;
+    const receive = async (message: ServerToBrowser) => {
       switch (message.type) {
         case "READY": {
+          if (readyReceived) break;
           readyReceived = true;
           let unavailable = "Audio playback unavailable";
           try {
             const output = new Player(message.outputHz);
             player = output;
             this.player = output;
+            // Keep local barge-in latency similar for 16 and 24 kHz mic chunks.
+            const speechChunks = Math.max(1, Math.round(BARGE_IN_CHUNKS * message.inputHz / 24000));
             let loudChunks = 0;
             const bargeIn = () => {
               // interrupt() reports idle synchronously; suppress new audio first.
@@ -197,7 +222,7 @@ export class VoiceSession {
             output.onActive = () => {
               if (ended) return;
               // Speech may have started while output was still buffering.
-              if (bargeInActive || loudChunks >= BARGE_IN_CHUNKS) bargeIn();
+              if (bargeInActive || loudChunks >= speechChunks) bargeIn();
               else if (this.state.phase === "listening") this.set({ phase: "speaking" });
             };
             output.onIdle = () => {
@@ -207,26 +232,31 @@ export class VoiceSession {
             if (ended) break;
 
             unavailable = "Microphone unavailable";
-            stopMic = await startMic(message.inputHz, () => this.state.muted, (base64Data, rms) => {
-              if (ended) return;
-              send({ type: "AUDIO", base64Data });
-              this.micLevel = rms;
-              if (rms > BARGE_IN_RMS) {
-                loudChunks += 1;
-                quietChunks = 0;
-                if (loudChunks >= BARGE_IN_CHUNKS && (output.playing || output.hasQueuedSpeech)) bargeIn();
-              } else {
-                loudChunks = 0;
-                if (bargeInActive && ++quietChunks >= BARGE_IN_QUIET_CHUNKS) {
-                  bargeInActive = false;
+            while (openingMic) await openingMic;
+            if (ended) break;
+            const acquire = async () => {
+              const stop = await startMic(message.inputHz, () => this.state.muted, (base64Data, rms) => {
+                if (ended) return;
+                send({ type: "AUDIO", base64Data });
+                this.micLevel = rms;
+                if (rms > BARGE_IN_RMS) {
+                  loudChunks += 1;
+                  quietChunks = 0;
+                  if (loudChunks >= speechChunks && (output.playing || output.hasQueuedSpeech)) bargeIn();
+                } else {
+                  loudChunks = 0;
+                  if (bargeInActive && ++quietChunks >= BARGE_IN_QUIET_CHUNKS) {
+                    bargeInActive = false;
+                  }
                 }
-              }
-            });
-            // The user may have ended the session while the permission prompt was open.
-            if (ended) {
-              await stopMic();
-              break;
-            }
+              });
+              if (ended) await stop();
+              else stopMic = stop;
+            };
+            const pending = acquire();
+            openingMic = pending.catch(() => {});
+            try { await pending; } finally { openingMic = null; }
+            if (ended) break;
             this.set({ phase: output.playing ? "speaking" : "listening" });
           } catch (error) {
             if (ended) break;
@@ -248,16 +278,16 @@ export class VoiceSession {
           // Captions never release the barge-in latch: GPT-Live streams the
           // interrupted reply's transcript deltas while the user still talks.
           // INTERRUPTION and quiet mic chunks release it.
-          this.set({ caption: `${message.role === "user" ? "You" : "Voice"}: ${message.text}` });
+          this.set({
+            caption: `${message.role === "user" ? "You" : "Voice"}: ${message.text}`,
+            ...(message.role === "user" || this.state.notice !== "send_failed" ? { notice: null } : {}),
+          });
           break;
         case "TOOL":
           this.set({
-            caption:
-              message.name === "send_to_agent"
-                ? `Sent to agent: ${message.detail}`
-                : message.name === "stop_agent"
-                  ? "Stopped the agent"
-                  : `Agent: ${message.detail}`,
+            notice: message.name === "send_failed" || message.name === "send_to_agent" || message.name === "stop_agent"
+              ? message.name : null,
+            caption: message.name === "send_to_agent" ? `Sent to agent: ${message.detail}` : `Agent: ${message.detail}`,
           });
           break;
         case "AGENT_STATUS":
@@ -272,22 +302,36 @@ export class VoiceSession {
           break;
       }
     };
+    ws.onmessage = async (event) => {
+      if (ended) return;
+      try {
+        const message = JSON.parse(String(event.data)) as ServerToBrowser;
+        if (typeof message.type !== "string") throw new Error("Missing message type");
+        await receive(message);
+      } catch {
+        if (ended) return;
+        this.set({ caption: "Invalid voice data. Start a new voice chat." });
+        await cleanup("error");
+      }
+    };
+    // Browsers dispatch error before close. Only close has the reason.
     ws.onerror = () => {
       if (ended) return;
-      this.set({ caption: "Could not reach the Voice Mode backend" });
-      void cleanup("error");
+      errorFallback ??= setTimeout(() => {
+        this.set({ caption: readyReceived ? "Voice connection lost" : "Could not reach the Voice Mode backend" });
+        void cleanup("error").catch(() => {});
+      }, 100);
     };
     ws.onclose = (event) => {
       if (ended) return;
-      if (!readyReceived) {
+      if (!readyReceived || (event?.code && event.code !== 1000 && event.code !== 1001)) {
         const reason = event?.reason?.trim();
-        const detail = reason
-          ? ` (${reason})`
-          : event?.code && event.code !== 1000
-            ? ` (code ${event.code})`
-            : "";
-        this.set({ caption: `Could not reach the Voice Mode backend${detail}` });
-        void cleanup("error");
+        const detail = event?.code && event.code !== 1000
+          ? ` (code ${event.code}${reason ? ": " + reason : ""})`
+          : reason ? ` (${reason})` : "";
+        const summary = readyReceived ? "Voice connection lost" : "Could not reach the Voice Mode backend";
+        this.set({ caption: summary + detail });
+        void cleanup("error").catch(() => {});
         return;
       }
       void cleanup("off");
