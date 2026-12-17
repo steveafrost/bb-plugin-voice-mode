@@ -9,7 +9,7 @@ Talk to a thread's agent hands-free, the way ChatGPT and Codex voice work.
 
 ## New in 0.4.1
 
-If Gemini does not mark your transcript as final, check the readback and say **yes** to confirm. If more words arrive after Gemini writes the request, Voice Mode uses your transcribed words instead. If the readback changes, confirm the new version. You can interrupt a reply without losing your next request.
+If Gemini does not mark your transcript as final, review the request in Voice Mode. Choose **Confirm** or **Cancel**. A spoken “yes” works only if Gemini marks it as final. If more words arrive after Gemini writes the request, review the updated text before you confirm. You can interrupt a reply without losing your next request.
 
 ## New in 0.4.0
 

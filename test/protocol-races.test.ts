@@ -115,7 +115,7 @@ describe("Gemini Live", () => {
     await tick(2000);
     expect(harness.sdk.callsTo("threads.send")).toHaveLength(0);
     expect(socket.result("fc-1")).toMatch(/confirm/);
-    socket.content({ inputTranscription: { text: "yes" } });
+    socket.content({ inputTranscription: { text: "yes", finished: true } });
     socket.confirm("fc-1");
     await tick(1500);
     expect(harness.sdk.callsTo("threads.send")[0]?.[0]).toMatchObject({ input: [{ text: "run the unit tests" }] });
@@ -225,6 +225,14 @@ describe("Gemini Live", () => {
   });
 });
 
+type TestSession = Awaited<ReturnType<typeof startSession>>;
+function prompt({ events }: TestSession) {
+  return events().filter((event) => event.type === "CONFIRMATION").at(-1)?.request;
+}
+function click({ browser }: TestSession, type: "CONFIRM" | "CANCEL", requestId: string) {
+  return browser.receive(JSON.stringify({ type, requestId }));
+}
+
 const request = "refactor the login code";
 const suffix = " but do not deploy it";
 const rewrite = "Refactor authentication.";
@@ -243,6 +251,190 @@ describe.each(["verbatim", "rewritten"] as const)("Gemini confirmation (%s)", (m
     complete(session.socket);
     return session;
   }
+
+  it.each([0, 350, 1300, 1450])("never approves a split yes starting %i ms after the tool", async (delay) => {
+    const session = await start();
+    const { socket, harness } = session;
+    say(socket, "deploy the code");
+    socket.call("ask", "send_to_agent", { text: "Deploy the code." });
+    await tick(400);
+    complete(socket);
+    const { id } = prompt(session);
+    socket.confirm("ask");
+    await tick(delay);
+    say(socket, "yes");
+    await tick(350);
+    say(socket, ", but wait for review", true);
+    expect(prompt(session)).toBeNull();
+    await click(session, "CONFIRM", id);
+    await tick(1600);
+    expect(harness.sdk.callsTo("threads.send")).toEqual([]);
+  });
+
+  it.each(["send_to_agent", "stop_agent", "get_agent_status"])("requires a click for %s when neither turn has a final marker", async (name) => {
+    const session = await start();
+    const { socket, harness } = session;
+    const counts = () => (["threads.send", "threads.stop", "threads.output"] as const).map((key) => harness.sdk.callsTo(key).length);
+    const before = counts();
+    say(socket, request);
+    socket.call("ask", name, { text: rewrite });
+    await tick(300);
+    complete(socket);
+    const { id } = prompt(session);
+    expect(prompt(session)).toMatchObject({ name, heard: request });
+    say(socket, "yes");
+    socket.confirm("ask");
+    await tick(1500);
+    expect(socket.result("confirm")).toMatch(/did not finish.*click Confirm/);
+    complete(socket);
+    expect(prompt(session).id).toBe(id);
+    expect(counts()).toEqual(before);
+    await click(session, "CONFIRM", id);
+    await click(session, "CONFIRM", id);
+    await tick();
+    expect(prompt(session)).toBeNull();
+    expect(counts().map((n, i) => n - before[i]!)).toEqual([
+      Number(name === "send_to_agent"), Number(name === "stop_agent"), Number(name === "get_agent_status"),
+    ]);
+    if (name === "send_to_agent") expect(harness.sdk.callsTo("threads.send")[0]?.[0]).toMatchObject({
+      input: [{ text: messageText === "rewritten" ? rewrite : request }],
+    });
+    expect(socket.sent.at(-1)?.clientContent.turns[0].parts[0].text).toContain("clicked Confirm");
+  });
+
+  it("reads back a revision on an incomplete yes, then requires a new final yes", async () => {
+    const session = await start();
+    const { socket, harness } = session;
+    say(socket, request);
+    socket.call("ask", "send_to_agent", { text: rewrite });
+    await tick(350);
+    say(socket, suffix);
+    complete(socket);
+    say(socket, "yes");
+    socket.confirm("ask");
+    complete(socket);
+    await tick(1500);
+    expect(socket.result("confirm")).toContain(request + suffix);
+    expect(harness.sdk.callsTo("threads.send")).toEqual([]);
+    expect(prompt(session).message).toBe(request + suffix);
+    say(socket, "yes", true);
+    socket.confirm("confirm", "final");
+    await tick();
+    expect(harness.sdk.callsTo("threads.send")[0]?.[0]).toMatchObject({ input: [{ text: request + suffix }] });
+  });
+
+  it("rotates the click ID for each late constraint and sends only the displayed revision", async () => {
+    const session = await start();
+    const { socket, harness } = session;
+    say(socket, request);
+    socket.call("ask", "send_to_agent", { text: rewrite });
+    await tick(350);
+    const first = prompt(session);
+    say(socket, suffix);
+    const revised = prompt(session);
+    expect(revised.message).toBe(request + suffix);
+    expect(revised.id).not.toBe(first.id);
+    await click(session, "CONFIRM", first.id);
+    await click(session, "CANCEL", first.id);
+    expect(harness.sdk.callsTo("threads.send")).toEqual([]);
+    expect(prompt(session)).toEqual(revised);
+    await click(session, "CONFIRM", revised.id);
+    await tick();
+    expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
+    expect(harness.sdk.callsTo("threads.send")[0]?.[0]).toMatchObject({ input: [{ text: request + suffix }] });
+  });
+
+  it.each(["before", "after", "empty"])("retries only on final voice approval (%s completion)", async (when) => {
+    const session = await propose();
+    const { socket, harness } = session;
+    const { id } = prompt(session);
+    if (when !== "empty") say(socket, "yes");
+    socket.confirm("ask");
+    await tick(1500);
+    expect(socket.result("confirm")).toMatch(/did not finish/);
+    if (when === "before") socket.content({ inputTranscription: { finished: true } });
+    else {
+      complete(socket);
+      say(socket, "yes", true);
+    }
+    expect(harness.sdk.callsTo("threads.send")).toEqual([]);
+    socket.confirm("ask", "retry");
+    await click(session, "CONFIRM", id);
+    await tick();
+    expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
+    expect(socket.result("retry")).toMatch(/^Sent/);
+    expect(prompt(session)).toBeNull();
+  });
+
+  it("reserves the click before a competing voice confirmation", async () => {
+    const session = await propose();
+    const { socket, harness } = session;
+    say(socket, "yes");
+    socket.confirm("ask");
+    await click(session, "CONFIRM", prompt(session).id);
+    socket.content({ inputTranscription: { finished: true } });
+    await tick(1600);
+    expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
+    expect(socket.result("confirm")).toMatch(/Not allowed/);
+  });
+
+  it.each(["CANCEL", "interruption", "proposal cancellation", "retry cancellation", "refusal", "close"])("removes the prompt and rejects stale clicks after %s", async (reason) => {
+    const session = await propose();
+    const { socket, harness } = session;
+    const { id } = prompt(session);
+    say(socket, "yes");
+    socket.confirm("ask");
+    await tick(1500);
+    complete(socket);
+    if (reason === "CANCEL") await click(session, "CANCEL", id);
+    if (reason === "proposal cancellation") cancel(socket, "ask");
+    if (reason === "retry cancellation") cancel(socket, "confirm");
+    if (reason === "interruption") socket.content({ interrupted: true, turnComplete: true });
+    if (reason === "refusal") say(socket, "no");
+    if (reason === "close") socket.close();
+    expect(prompt(session)).toBeNull();
+    if (reason !== "close") {
+      await click(session, "CONFIRM", id);
+      if (reason === "refusal") complete(socket);
+      say(socket, "yes", true);
+      socket.call("stray", "send_to_agent", { text: rewrite });
+      socket.confirm("ask", "retry");
+    }
+    await tick(1600);
+    expect(harness.sdk.callsTo("threads.send")).toEqual([]);
+  });
+
+  it("accepts a new request after browser cancellation", async () => {
+    const session = await propose();
+    const { socket, harness } = session;
+    await click(session, "CANCEL", prompt(session).id);
+    say(socket, "run tests", true);
+    socket.call("new", "send_to_agent", { text: "Run tests." });
+    await tick();
+    expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
+    expect(harness.sdk.callsTo("threads.send")[0]?.[0]).toMatchObject({
+      input: [{ text: messageText === "rewritten" ? "Run tests." : "run tests" }],
+    });
+  });
+
+  it.each(["new request", "cancel then chat"])("allows an unrelated yes after %s", async (scenario) => {
+    const session = await propose();
+    const { socket, harness } = session;
+    if (scenario === "new request") {
+      say(socket, "test instead", true);
+      socket.call("replace", "send_to_agent", { text: "Run tests." });
+    } else {
+      cancel(socket, "ask");
+      say(socket, "what time is it?", true);
+      socket.content({ outputTranscription: { text: "3pm" } });
+    }
+    complete(socket);
+    say(socket, "Yes, go ahead", true);
+    socket.call("reply", "send_to_agent", { text: "Fix the test." });
+    await tick();
+    expect(socket.result("reply")).toMatch(/^Sent/);
+    expect(harness.sdk.callsTo("threads.send")).toHaveLength(scenario === "new request" ? 2 : 1);
+  });
 
   it.each(["Yes", "Yes, please", "Yes, go ahead", "Go ahead", "Confirm"])("forwards an unrelated agent reply: %s", async (reply) => {
     const { socket, harness } = await start();
@@ -293,7 +485,7 @@ describe.each(["verbatim", "rewritten"] as const)("Gemini confirmation (%s)", (m
     expect(harness.sdk.callsTo("threads.send")).toEqual([]);
   });
 
-  it.each([true, false])("releases a clean yes on the final marker or at the deadline (final: %s)", async (final) => {
+  it.each([true, false])("requires a final marker for spoken approval (final: %s)", async (final) => {
     const { socket, harness } = await propose();
     say(socket, "yes");
     socket.confirm("ask");
@@ -301,29 +493,30 @@ describe.each(["verbatim", "rewritten"] as const)("Gemini confirmation (%s)", (m
     expect(harness.sdk.callsTo("threads.send")).toEqual([]);
     if (final) socket.content({ inputTranscription: { finished: true } });
     await tick(final ? 0 : 1);
-    expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
+    expect(harness.sdk.callsTo("threads.send")).toHaveLength(final ? 1 : 0);
+    if (!final) expect(socket.result("confirm")).toMatch(/did not finish.*click Confirm/);
   });
 
-  it.each([100, 350])("keeps a constraint that arrives at %i ms, including after the readback", async (delay) => {
+  it.each([100, 350, 1600])("keeps a constraint that arrives at %i ms, including after the readback", async (delay) => {
     const { socket, harness, events } = await start();
     say(socket, request);
     socket.call("ask", "send_to_agent", { text: rewrite });
     await tick(delay);
-    if (delay === 350) expect(socket.result("ask")).toContain(request);
+    if (delay >= 300) expect(socket.result("ask")).toContain(request);
     say(socket, suffix);
     await tick(1500);
     expect(harness.sdk.callsTo("threads.send")).toEqual([]);
-    expect(events().at(-1)).toMatchObject({ role: "user", text: request + suffix });
+    expect(events()).toContainEqual({ type: "TRANSCRIPT", role: "user", text: request + suffix });
     expect(socket.result("ask")).toMatch(/Read back.*confirm_agent_request/);
     complete(socket);
-    say(socket, "Yes, go ahead.");
+    say(socket, "Yes, go ahead.", true);
     socket.confirm("ask");
     await tick(1500);
-    if (delay === 350) {
+    if (delay >= 300) {
       expect(harness.sdk.callsTo("threads.send")).toEqual([]);
       expect(socket.result("confirm")).toContain(request + suffix);
       complete(socket);
-      say(socket, "yes");
+      say(socket, "yes", true);
       socket.confirm("confirm", "accept");
       await tick(1500);
     } else expect(socket.result("ask")).toContain(request + suffix);
@@ -344,7 +537,7 @@ describe.each(["verbatim", "rewritten"] as const)("Gemini confirmation (%s)", (m
     await tick();
     expect(socket.result("same-turn")).toMatch(/Not allowed/);
     complete(socket);
-    say(socket, "Yes, go ahead.", false);
+    say(socket, "Yes, go ahead.", true);
     socket.confirm("ask");
     socket.confirm("ask", "duplicate");
     await tick(1500);
@@ -514,9 +707,9 @@ describe("Gemini response boundaries", () => {
     await tick(300);
     expect(socket.result("ask")).toContain(JSON.stringify("refactor it\nlogin.ts"));
     complete(socket);
-    say(socket, "yes");
+    say(socket, "yes", true);
     socket.confirm("ask");
-    await tick(1500);
+    await tick();
     complete(socket);
     say(socket, "another request", true);
     socket.confirm("ask");
@@ -531,9 +724,9 @@ describe("Gemini response boundaries", () => {
     socket.call("ask", "send_to_agent");
     await tick(300);
     complete(socket);
-    say(socket, "yes");
+    say(socket, "yes", true);
     socket.confirm("ask");
-    await tick(1500);
+    await tick();
     expect(socket.result("confirm")).toContain("too long");
     expect(harness.sdk.callsTo("threads.send")).toEqual([]);
   });
@@ -570,7 +763,7 @@ describe("Gemini response boundaries", () => {
     expect(socket.result("stop")).toContain('"heard":"stop the agent"');
     expect(harness.sdk.callsTo("threads.stop")).toEqual([]);
     complete(socket);
-    say(socket, "yes");
+    say(socket, "yes", true);
     socket.confirm("stop");
     await tick(1500);
     expect(harness.sdk.callsTo("threads.stop")).toHaveLength(1);
@@ -610,6 +803,16 @@ describe("Gemini response boundaries", () => {
     expect(harness.sdk.callsTo("threads.send")).toEqual([]);
     expect(socket.result("later")).toMatch(/Not allowed/);
   });
+});
+
+it.each(["realtime", "live"] as const)("ignores Gemini decisions for %s", async (protocol) => {
+  const session = await startSession({ protocol });
+  await click(session, "CONFIRM", "test");
+  await click(session, "CANCEL", "test");
+  expect(prompt(session)).toBeUndefined();
+  expect(JSON.stringify(session.socket.sent)).not.toContain("confirm_agent_request");
+  expect(session.harness.sdk.callsTo("threads.send")).toEqual([]);
+  expect(session.harness.sdk.callsTo("threads.stop")).toEqual([]);
 });
 
 describe("OpenAI Realtime", () => {

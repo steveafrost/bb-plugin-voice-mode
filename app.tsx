@@ -22,7 +22,7 @@ import {
   useRealtime,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
-import { isLive, sessionFor, stopAllSessions, subscribeAll, undockedSession, type Phase, type VoiceSession, type VoiceState } from "./session";
+import { confirmationSession, isLive, sessionFor, stopAllSessions, subscribeAll, undockedSession, type Phase, type VoiceSession, type VoiceState } from "./session";
 import { SETUP_STEP } from "./voice-options";
 import { composerCanStart } from "./compact-hosts";
 import type { VoiceSettings, voiceModeRpcContract } from "./contract";
@@ -675,6 +675,31 @@ function useWidgetStyle(): { widgetStyle: VoiceSettings["widgetStyle"] | undefin
   return { widgetStyle, isLoading };
 }
 
+// One prompt per session, whether the pill is docked or in the sidebar.
+function ConfirmationOverlay() {
+  const session = useSyncExternalStore(subscribeAll, confirmationSession);
+  return session ? <ConfirmationBar session={session} /> : null;
+}
+
+function ConfirmationBar({ session }: { session: VoiceSession }) {
+  const { confirmation } = useVoiceState(session);
+  if (!confirmation) return null;
+  const { name, message, heard, id } = confirmation;
+  const action = name === "send_to_agent" ? "Send to agent" : name === "stop_agent" ? "Stop agent" : "Check agent status";
+  return (
+    <section className="voice-mode-confirm" aria-label="Voice Mode confirmation">
+      <div role="status" aria-atomic="true" className="voice-mode-confirm__copy">
+        <strong>{action} · <ThreadTitle threadId={session.threadId} /></strong>
+        <div tabIndex={0} key={id}>{name === "send_to_agent" ? message : heard}</div>
+      </div>
+      <div className="voice-mode-confirm__actions" key={id}>
+        <button type="button" onClick={() => session.decide("CANCEL", id)}>Cancel</button>
+        <button type="button" onClick={() => session.decide("CONFIRM", id)}>Confirm</button>
+      </div>
+    </section>
+  );
+}
+
 function FloatingVoice() {
   const session = useSyncExternalStore(subscribeAll, undockedSession);
   const slot = useSidebarSlot(session !== null);
@@ -820,6 +845,11 @@ export default definePluginApp((app) => {
       const session = sessionFor(composer.scope.threadId);
       void (isLive(session.state.phase) ? session.stop() : session.start());
     },
+  });
+
+  app.slots.experimental_appOverlay({
+    id: "voice-mode-confirmation",
+    component: ConfirmationOverlay,
   });
 
   app.slots.experimental_appOverlay({

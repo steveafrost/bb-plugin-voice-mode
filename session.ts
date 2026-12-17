@@ -2,7 +2,7 @@
 // navigating away (Settings, another thread) keeps it talking, and the app
 // overlay shows a floating pill until you're back. Only one session runs at a
 // time: starting a second ends the first.
-import type { BrowserToServer, ServerToBrowser } from "./server";
+import type { BrowserToServer, Confirmation, ServerToBrowser } from "./server";
 import { BARGE_IN_CHUNKS, BARGE_IN_RMS, Player, startMic } from "./audio";
 
 const PLUGIN_ID = "voice-mode";
@@ -17,6 +17,7 @@ export interface VoiceState {
   muted: boolean;
   caption: string;
   agentStatus: string | null;
+  confirmation?: Confirmation | null;
   notice?: "send_failed" | "send_to_agent" | "stop_agent" | null;
 }
 
@@ -45,6 +46,7 @@ export class VoiceSession {
    * next start() wait for it, so two runs never hold the mic at once. Never rejects.
    */
   private stopping: Promise<void> | null = null;
+  private sendDecision?: (message: BrowserToServer) => void;
   private player: Player | null = null;
   private micLevel = 0;
   private mounts = 0;
@@ -64,6 +66,10 @@ export class VoiceSession {
   };
 
   getState = () => this.state;
+
+  decide(type: "CONFIRM" | "CANCEL", requestId: string) {
+    if (this.state.confirmation?.id === requestId) this.sendDecision?.({ type, requestId });
+  }
 
   private set(patch: Partial<VoiceState>) {
     this.state = { ...this.state, ...patch };
@@ -157,6 +163,7 @@ export class VoiceSession {
     const send = (message: BrowserToServer) => {
       if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
     };
+    this.sendDecision = send;
     let ending: Promise<void> | null = null;
     const cleanup = (next: Phase = "off"): Promise<void> => {
       // A second caller waits for the teardown already running.
@@ -180,6 +187,10 @@ export class VoiceSession {
       bargeInActive = false;
       quietChunks = 0;
       // Give up only what this run owns; a newer run may hold the session by now.
+      if (this.sendDecision === send) {
+        this.sendDecision = undefined;
+        if (this.state.confirmation) this.set({ confirmation: null });
+      }
       if (this.owner === run) this.owner = 0;
       if (this.teardown === teardown) this.teardown = null;
       try {
@@ -283,6 +294,9 @@ export class VoiceSession {
             ...(message.role === "user" || this.state.notice !== "send_failed" ? { notice: null } : {}),
           });
           break;
+        case "CONFIRMATION":
+          this.set({ confirmation: message.request });
+          break;
         case "TOOL":
           this.set({
             notice: message.name === "send_failed" || message.name === "send_to_agent" || message.name === "stop_agent"
@@ -363,6 +377,13 @@ export function undockedSession(): VoiceSession | null {
     if (session.state.phase === "error") failed ??= session;
   }
   return failed;
+}
+
+export function confirmationSession(): VoiceSession | null {
+  for (const session of sessions.values()) {
+    if (isLive(session.state.phase) && session.state.confirmation) return session;
+  }
+  return null;
 }
 
 export function sessionFor(threadId: string): VoiceSession {

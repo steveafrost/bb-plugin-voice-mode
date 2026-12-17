@@ -176,11 +176,14 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+export type Confirmation = { id: string; name: string; message: string; heard: string };
+
 /** Messages the backend sends to the browser. */
 export type ServerToBrowser =
   | { type: "READY"; inputHz: number; outputHz: number }
   | { type: "AUDIO"; base64Data: string; pts?: number }
   | { type: "INTERRUPTION" }
+  | { type: "CONFIRMATION"; request: Confirmation | null }
   | { type: "TRANSCRIPT"; role: "user" | "assistant"; text: string }
   | { type: "TOOL"; name: string; detail: string }
   | { type: "AGENT_STATUS"; status: string }
@@ -188,7 +191,10 @@ export type ServerToBrowser =
   | { type: "ENDED" };
 
 /** Messages the browser sends to the backend. */
-export type BrowserToServer = { type: "AUDIO"; base64Data: string } | { type: "END" };
+export type BrowserToServer =
+  | { type: "AUDIO"; base64Data: string }
+  | { type: "CONFIRM" | "CANCEL"; requestId: string }
+  | { type: "END" };
 
 type DelegationChoice = { model: string; reasoningEffort?: string };
 
@@ -888,6 +894,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (closed) return;
       // Best effort (toBrowser never throws). Everything after it runs whatever
       // state the browser socket is in: the upstream socket is a paid API.
+      gemini?.close();
       toBrowser({ type: "ENDED" });
       closed = true;
       if (idleTimer) clearInterval(idleTimer);
@@ -895,7 +902,6 @@ export default async function plugin(bb: BbPluginApi) {
       if (commentaryTimer) clearTimeout(commentaryTimer);
       commentaryTimer = null;
       clearTimeout(handshake);
-      gemini?.close();
       for (const item of claimed.values()) for (const wake of item.wake.splice(0)) wake();
       liveTracker.close();
       const watching = watchers.get(threadId);
@@ -1471,6 +1477,7 @@ export default async function plugin(bb: BbPluginApi) {
     function startGemini() {
       return new GeminiSession({
         send: toUpstream, browser: toBrowser,
+        notice: (text) => queueUpdate(`[bb update] Voice Mode: ${text}`),
         rewritten: messageText === "rewritten",
         takeContext(count) {
           // Freeze the same prior utterances as runTool, without making a
@@ -1735,6 +1742,10 @@ export default async function plugin(bb: BbPluginApi) {
             );
           }
         } else if (message.type === "END") shutdown();
+        else if (ready && !closed && (message.type === "CONFIRM" || message.type === "CANCEL") &&
+            typeof message.requestId === "string") {
+          gemini?.decide(message.type, message.requestId);
+        }
       },
       onClose() {
         browser = null;
