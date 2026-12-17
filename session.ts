@@ -188,6 +188,8 @@ export class VoiceSession {
             const output = new Player(message.outputHz);
             player = output;
             this.player = output;
+            // Keep local barge-in latency similar for 16 and 24 kHz mic chunks.
+            const speechChunks = Math.max(1, Math.round(BARGE_IN_CHUNKS * message.inputHz / 24000));
             let loudChunks = 0;
             const bargeIn = () => {
               // interrupt() reports idle synchronously; suppress new audio first.
@@ -197,7 +199,7 @@ export class VoiceSession {
             output.onActive = () => {
               if (ended) return;
               // Speech may have started while output was still buffering.
-              if (bargeInActive || loudChunks >= BARGE_IN_CHUNKS) bargeIn();
+              if (bargeInActive || loudChunks >= speechChunks) bargeIn();
               else if (this.state.phase === "listening") this.set({ phase: "speaking" });
             };
             output.onIdle = () => {
@@ -214,7 +216,7 @@ export class VoiceSession {
               if (rms > BARGE_IN_RMS) {
                 loudChunks += 1;
                 quietChunks = 0;
-                if (loudChunks >= BARGE_IN_CHUNKS && (output.playing || output.hasQueuedSpeech)) bargeIn();
+                if (loudChunks >= speechChunks && (output.playing || output.hasQueuedSpeech)) bargeIn();
               } else {
                 loudChunks = 0;
                 if (bargeInActive && ++quietChunks >= BARGE_IN_QUIET_CHUNKS) {

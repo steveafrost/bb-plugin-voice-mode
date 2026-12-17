@@ -11,68 +11,62 @@ agent is done, and stops talking the moment you talk over it.
 [Watch the full 90-second demo with sound](https://github.com/steveafrost/bb-plugin-voice-mode/releases/download/v0.1.0/voice-mode-demo-public.mp4).
 
 - `server.ts` — the backend. A `bb.http` WebSocket route relays browser audio
-  to an [OpenAI Realtime](https://platform.openai.com/docs/guides/realtime)
-  session and runs the voice model's tools (`send_to_agent`, `stop_agent`,
+  to [OpenAI Realtime](https://platform.openai.com/docs/guides/realtime), GPT-Live,
+  or [Gemini Live](https://ai.google.dev/gemini-api/docs/live) and runs the voice model's tools (`send_to_agent`, `stop_agent`,
   `get_agent_status`) against the thread with `bb.sdk`. When the agent's turn
   settles, it hands the result back to the voice model to summarize aloud.
 - `app.tsx`, `session.ts`, `audio.ts` — the frontend. A composer action swaps
   bb's send button for the waveform while the composer is empty and the agent
   is idle, and shows a
   pill (live waveform, status, mute, end) in place of bb's mic while a session
-  runs. Mic capture is 24 kHz PCM with echo cancellation. It uses an AudioWorklet,
+  runs. Mic capture is mono PCM16 with echo cancellation (16 kHz for Gemini, 24 kHz for OpenAI). Playback is 24 kHz. It uses an AudioWorklet,
   or falls back to ScriptProcessor if the worklet cannot load. Playback stops
   immediately on barge-in.
 - `skills/voice-mode/SKILL.md` — tells the thread's agent how voice messages
   arrive (the user's own transcribed words, optionally marked `[Voice Mode]`)
   and that its final message is read back.
-- `test/` — backend tests against a fake host and a fake Realtime socket.
+- `test/` — mocked BB hosts, fake sockets, synthetic audio and jsdom settings tests.
 
 ## Setup
 
-Pick one in **Settings → Plugins → Voice Mode**, under **Connection** (or with
-[`bb voice-mode config`](#settings)):
+Try the waveform first. **Automatic** uses installed realtime connectors without
+extra setup. If none is available, add an OpenAI or Gemini API key under
+**Settings → Plugins → Voice Mode → Connection**. No particular plugin is required.
+A chat sign-in or a dictation service is not a realtime connection.
 
-- **OpenAI API key** — save a key under **Connection**. Choose **Realtime voice model** (`gpt-realtime-2`
-  by default) and a **Voice**. The session connects to `wss://api.openai.com/v1/realtime`
-  or, for a `gpt-live-*` model, `wss://api.openai.com/v1/live/sessions`. Audio goes straight to OpenAI,
-  around any company proxy. For another endpoint, use a connection plugin.
-- **A connection plugin** — any installed plugin that publishes a discoverable
-  `realtimeConnection` rpc returning
-  `{ protocol, url, headers, model? }`. The protocol is `openai-realtime` or
-  `openai-live`, the URL must be `wss://`, and `openai-live` requires a model.
-  The plugin picks the model unless you explicitly choose one in Voice Mode. This lets a company proxy own credentials and the model
-  choice. See [Connection plugins](#connection-plugins) for the two that are
-  known to work.
+**Connection mode** controls where your audio and thread data can go:
 
-**Connection mode** (`connection`) decides which one:
+- **Automatic** (`auto`): try discovered `realtimeConnection` plugins in plugin ID
+  order, then your saved OpenAI key, then your saved Gemini key. A direct key
+  bypasses any proxy and can bill your own account. Selection is automatic;
+  you won't be prompted before fallback. Only enable connectors you trust.
+- **Connection plugin only** (`plugin`): only the first listed connector. Choose
+  a specific plugin (`plugin:<id>`) to pin it even if other plugins are added.
+  A missing or failing selection never sends audio elsewhere.
+- **OpenAI API key** (`openai-api-key`): only OpenAI, via `/v1/realtime` or
+  `/v1/live/sessions` for GPT-Live. Default model `gpt-realtime-2`.
+- **Gemini API key** (`gemini-api-key`): only Google's Gemini Live
+  `v1beta.GenerativeService.BidiGenerateContent` WebSocket. Default model
+  `gemini-2.5-flash-native-audio-preview-12-2025`. Preview models may change;
+  use **Models** to select another Live model available to your account.
 
-- **Automatic** (`auto`, the default) prefers an installed connection plugin. If none is
-  available, or discovering or resolving its connection fails (for example,
-  it has no token or returns an invalid connection), Voice Mode uses your
-  configured OpenAI API key instead. Plugin resolution failures are logged
-  on the server; switching to the key does not ask for confirmation. This
-  sends audio and session context directly to OpenAI, bypassing any company
-  proxy, and uses your OpenAI API account.
-- **Connection plugin only** (`plugin`) uses only a connection plugin. If it is missing or fails, the
-  session fails; a configured OpenAI API key is never used. Choose this mode
-  when sessions must stay on your company's connection.
-- **OpenAI API key** (`openai-api-key`) uses only the configured OpenAI API
-  key and ignores connection plugins.
-
-The top of the Connection section says which one a session would use right
-now: the connection plugin it found, your OpenAI API key, or "Not configured".
+Discovery is not a health check. In Automatic, a failed RPC, invalid connection,
+setup timeout, rejection or disconnect before `READY` advances to the next
+candidate. The last plugin gets one credential refresh on a socket failure.
+The browser starts the microphone only after setup succeeds. **Once ready,
+Voice Mode never changes providers**: losing the connection ends the chat.
 
 ### Settings
 
 **Settings → Plugins → Voice Mode** has three sections:
 
-- **Connection** — save an OpenAI key or open **Browse connection plugins**
+- **Connection** — pick a connector, save a key or open **Browse connection plugins**
   for install commands. Plugin-only mode never uses a saved key, but you can
   still remove it. Key-only mode hides the plugin list.
 - **Voice & behavior** — the spoken voice, the sidebar widget's style, whether
   the agent gets your words verbatim or rewritten, and whether spoken messages
   are tagged `[Voice Mode]`.
-- **Models** — the realtime voice model, and under **Advanced model
+- **Models** — separate OpenAI and Gemini Live choices, and under **Advanced model
   overrides** the input transcription model and the GPT-Live delegation
   model.
 
@@ -82,24 +76,30 @@ The same settings are on the command line, for scripts and agents:
 bb voice-mode config                        # every setting; add --json for JSON
 bb voice-mode config set voice cedar
 bb voice-mode config set connection plugin
+bb voice-mode config set connection gemini-api-key
+bb voice-mode config set geminiVoice Puck
 bb voice-mode config unset voice            # back to the default
 printf %s "$OPENAI_API_KEY" | bb voice-mode config set openaiApiKey --value-stdin
 bb voice-mode config unset openaiApiKey     # remove the key
+bb voice-mode config set geminiApiKey --value-stdin  # supply the key via stdin
 ```
 
 | Key | Values | Default |
 | --- | --- | --- |
-| `connection` | `auto`, `plugin`, `openai-api-key` | `auto` |
+| `connection` | `auto`, `plugin`, `plugin:<id>`, `openai-api-key`, `gemini-api-key` | `auto` |
 | `voice` | `marin`, `cedar`, `alloy`, `ash`, `ballad`, `coral`, `echo`, `sage`, `shimmer`, `verse` | `marin` |
+| `geminiVoice` | `Kore`, `Puck`, `Aoede`, `Charon`, `Fenrir`, `Leda`, `Orus`, `Zephyr` | `Kore` |
 | `widgetStyle` | `detailed`, `compact` | `detailed` |
 | `messageText` | `verbatim`, `rewritten` | `verbatim` |
 | `prefixMessages` | `true`, `false` | `false` |
-| `realtimeModel` | a model id, or empty for the connection's default | empty |
+| `geminiModel` | a Gemini Live model id, or empty for the connection default | empty |
+| `realtimeModel` | an OpenAI model id, or empty for the connection's default | empty |
 | `transcribeModel` | a model id | `gpt-4o-mini-transcribe` |
 | `delegationModel` | a model id, or empty for automatic | empty |
-| `openaiApiKey` | your key | not set |
+| `openaiApiKey` | your OpenAI key | not set |
+| `geminiApiKey` | your Gemini key | not set |
 
-The OpenAI API key is kept in a file only your user can read (mode `0600`) in
+Each API key is kept in its own file only your user can read (mode `0600`) in
 the plugin's data directory on the bb host. It is never sent back to the
 browser, never printed by `bb voice-mode config` (which shows `set` or
 `not set`), and never written to the plugin's database. On bb versions older
@@ -112,10 +112,17 @@ over by themselves the first time this version loads.
 
 ### Connection plugins
 
-Voice Mode installs with none of these. Both below plug into the
-`realtimeConnection` hook, so Voice Mode itself doesn't need to know about
-them. Install one and leave **Connection mode** on Automatic. The Connection
-section lists them too, with commands to copy.
+A connector publishes a discoverable `realtimeConnection` RPC returning
+`{ protocol, url, headers?, model? }`. Use `wss://` and `openai-realtime`,
+`openai-live` (model required) or `gemini-live`. Use a Gemini Live or native-audio
+model for Gemini. Headers and endpoints are used only for that connector.
+
+Voice Mode asks for the default connection first, without a model, and only
+requests an override for the protocol it received. A connector may decline
+model overrides. A discoverable `models.list` on the **same plugin** can supply
+model choices. A chat catalog alone is not a connector. When the protocol isn't
+known yet, the two families have separate controls. Pin a connector to see its
+own model list. Direct key modes query only that provider's model catalog.
 
 **Realtime Gateway** — runs sessions through a Vercel AI Gateway key, so voice
 bills to one gateway account and the bb host never needs an OpenAI key:
@@ -127,46 +134,15 @@ bb realtime-gateway test   # mint a secret and open one real session
 
 Docs: https://github.com/steveafrost/bb-plugin-realtime-gateway
 
-**ChatGPT Realtime Connection** (`codex-realtime`, by gpambrozio) — hands
-Voice Mode the ChatGPT token `codex login` already stores on disk. This is the
-subscription path:
+### Gemini Live
 
-```bash
-bb plugin install 'git:github.com/gpambrozio/bb-plugins@codex-realtime/v0.1.0' --plugin codex-realtime
-```
-
-Docs: https://github.com/gpambrozio/bb-plugins/tree/main/codex-realtime
-
-Only one connection plugin can serve a session: if two are installed, Voice
-Mode asks the first one discovery returns and ignores the rest. Uninstall the
-other, or set the connection mode explicitly.
-
-### Subscriptions and ChatGPT sign-in
-
-Voice Mode has no subscription sign-in of its own. It talks to the OpenAI
-Realtime API with an OpenAI API key, or with whatever credential a connection
-plugin returns — so the subscription case is the `codex-realtime` plugin
-above.
-
-It is a community plugin, not maintained here. Sending that token to the
-Realtime API is undocumented by OpenAI, and OpenAI already refuses it for at
-least one voice model (`gpt-live-1`), so it can stop working without notice.
-Whether the ChatGPT or Codex terms permit another program to reuse the Codex
-sign-in this way is not something this project has verified. Voice chats
-started this way count against that ChatGPT plan.
-
-To see which path a session used, check the source Voice Mode logs
-(`bb plugin logs voice-mode`). Setting the connection mode to **Connection plugin only** makes a
-failing plugin's reason appear on screen instead of falling back to the key.
-
-Without a usable plugin connection or API key, the session fails with setup
-instructions. A plugin WebSocket handshake failure gets one connection
-refresh attempt; the same selection rules apply if that refresh fails to
-resolve a connection. Socket failures do not otherwise automatically switch
-providers.
-
-Keys stay on the bb server host; the browser only talks to the plugin's own
-WebSocket route.
+Gemini provides input and output transcription and activity detection. The
+session sends tool results over `toolResponse`; turn updates wait for the
+model to finish speaking. Verbatim forwarding assembles transcription deltas.
+If a tool call arrives before the transcription, Voice Mode waits up to 1.5
+seconds for speech and declines the call if none arrives. Interruption stops
+playback and discards any pending call that hasn't run. Stopping speech can't
+undo work already sent to the agent.
 
 ## GPT-Live
 
@@ -208,7 +184,10 @@ drops silent frames after a 400 ms hangover. Silent frames do not reset the idle
 While a session is on, the realtime provider you configured gets your
 microphone audio, the thread title, the agent's latest message when you
 start, and each agent reply that finishes during the session (first 2,500
-characters of each). Nothing is sent until you start a session.
+characters of each). Opening Settings may request model lists, but sends no
+mic audio or thread contents. A GPT-Live connector receives initial context
+in its setup message, even if setup subsequently fails. Other protocols
+receive it after setup. Direct API keys are never sent to connector plugins.
 
 Agent replies can quote text from anywhere (issues, web pages, files), so
 Voice Mode treats them as data: they never go in the voice model's

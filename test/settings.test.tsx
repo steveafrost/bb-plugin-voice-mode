@@ -26,7 +26,7 @@ describe("model settings before the live catalog loads", () => {
 
   it("defaults the realtime picker to the connection's own model", () => {
     expect(optionsOf("vm-realtime-model")).toEqual([
-      { value: "", selected: true, label: "Connection default (gpt-realtime-2)" },
+      { value: "", selected: true, label: "Connection default" },
     ]);
   });
 
@@ -220,6 +220,6 @@ describe("VoiceModelSelectRow grouping and latestModelsOnly", () => {
     const runtimeImports = [...src.matchAll(/^import\s+(type\s+)?(?:[^;]*?\s+from\s+)?"([^"]+)";/gms)]
       .filter((m) => !m[1])
       .map((m) => m[2]);
-    expect(runtimeImports).toEqual(["react", "@get-bb/plugin-sdk/app", "./connection-plugins"]);
+    expect(runtimeImports).toEqual(["react", "@get-bb/plugin-sdk/app", "./connection-plugins", "./voice-options"]);
   });
 });

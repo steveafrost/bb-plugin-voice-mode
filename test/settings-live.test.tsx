@@ -369,3 +369,22 @@ describe("advanced model overrides", () => {
     expect(callsTo("modelSettings.set").map((call) => call.input)).toEqual([{ delegationModel: "gpt-5-mini" }]);
   });
 });
+
+it("isolates the Gemini picker and drops stale OpenAI overrides on a provider change", async () => {
+  await render();
+  await answerSelection(0, { ...SELECTION, realtimeModel: "gpt-realtime", delegationModel: "gpt-5-mini" });
+  await answerLoad(0, "gpt-realtime");
+  await connectionChanged();
+  const id = "gemini-3.1-flash-live-preview";
+  await act(async () => {
+    for (const call of load(1)) call.resolve({ family: "gemini", models: call.input.scope === "realtime"
+      ? [{ id, name: id, vendor: "google", api: "gemini-live" }] : [] });
+  });
+  expect(container.textContent).not.toMatch(/gpt-|Advanced model overrides/);
+  const picker = container.querySelector<HTMLSelectElement>("#vm-gemini-model")!;
+  await act(async () => {
+    picker.value = id;
+    picker.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(callsTo("modelSettings.set")[0]?.input).toEqual({ geminiModel: id });
+});

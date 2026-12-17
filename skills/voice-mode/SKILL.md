@@ -24,11 +24,20 @@ The session starts from the waveform that replaces the send button when the
 composer is empty and the agent is idle, or from the "Start or end voice
 chat" command (default Ctrl+Shift+V, rebindable in Settings → Keyboard). Settings live in
 Settings → Plugins → Voice Mode (Connection, Voice & behavior, Models) and in
-`bb voice-mode config` (add `--json`), which shows connection, voice,
-widgetStyle, messageText, prefixMessages, realtimeModel, transcribeModel,
-delegationModel and whether an openaiApiKey is set (never its value). Change
-one with `bb voice-mode config set <key> <value>` and reset it with
-`bb voice-mode config unset <key>`. With `connection` on `auto`, a plugin that publishes a
-discoverable `realtimeConnection` rpc supplies the session; otherwise the
-OpenAI API key is used. The voice model can be `gpt-realtime-*` or GPT-Live
-(`gpt-live-*`). Either way, only the user's own words trigger a send.
+`bb voice-mode config` (add `--json`). It shows the installed connection
+plugins, model and voice choices, whether each key is set and any next step.
+Change one setting with `bb voice-mode config set <key> <value>` or reset it
+with `bb voice-mode config unset <key>`. Never ask for a key in chat; use
+Settings or `--value-stdin` for `openaiApiKey` and `geminiApiKey`.
+
+Automatic (`auto`) tries discoverable `realtimeConnection` plugins by ID,
+then saved OpenAI and Gemini keys. Direct keys bypass any proxy. Fallback
+stops before the microphone starts; an active session never changes provider.
+Pin `plugin:<id>`, `plugin` (first only), `openai-api-key` or `gemini-api-key`
+for no fallback. A chat sign-in or file transcription alone isn't a connector.
+If none is configured, add an OpenAI or Gemini key under Connection.
+
+`voice` and `realtimeModel` apply to OpenAI Realtime or GPT-Live;
+`transcribeModel` and `delegationModel` are their respective advanced options.
+Gemini Live uses `geminiVoice`, `geminiModel` and native transcription.
+`widgetStyle`, `messageText` and `prefixMessages` apply across providers.

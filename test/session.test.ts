@@ -257,3 +257,17 @@ it("ends cleanly when the websocket closes after READY", async () => {
   await close(1000, "");
   expect(session.getState()).toMatchObject({ phase: "off", caption: "" });
 });
+
+it("starts the Gemini mic at 16 kHz only after READY and interrupts on server barge-in", async () => {
+  const { session, receive, say } = await connect();
+  expect(audio.startMic).not.toHaveBeenCalled();
+  await receive({ type: "READY", inputHz: 16000, outputHz: 24000 });
+  expect(audio.startMic).toHaveBeenCalledWith(16000, expect.any(Function), expect.any(Function));
+  await receive({ type: "AUDIO", base64Data: "AAAA" });
+  audio.player!.hasQueuedSpeech = true;
+  for (let i = 0; i < 3; i++) say(0.1);
+  expect(audio.interrupt).toHaveBeenCalledTimes(1);
+  await receive({ type: "INTERRUPTION" });
+  expect(audio.interrupt).toHaveBeenCalledTimes(2);
+  await session.stop();
+});

@@ -4,11 +4,12 @@
 // `.vm-settings-*` rules in app.css with bb's theme variables.
 //
 // The values live in the plugin's backend (see server.ts), so the page reads
-// and writes them over rpc. The OpenAI API key only ever goes one way: the
+// and writes them over rpc. Each API key only ever goes one way: the
 // page can save or remove it, and learns just whether one is set.
 import { type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { type PluginSettingsSectionProps, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { ConnectionPluginList, MULTIPLE_PLUGINS_NOTE } from "./connection-plugins";
+import { GEMINI_VOICES, SETUP_STEP, isGeminiModel } from "./voice-options";
 import type {
   VoiceModelOption,
   VoiceModelSelection,
@@ -55,12 +56,14 @@ export const CONNECTION_OPTIONS: ReadonlyArray<Option<VoiceSettings["connection"
   { value: "auto", label: "Automatic" },
   { value: "plugin", label: "Connection plugin only" },
   { value: "openai-api-key", label: "OpenAI API key" },
+  { value: "gemini-api-key", label: "Gemini API key" },
 ];
 
 const CONNECTION_DESCRIPTIONS: Record<VoiceSettings["connection"], string> = {
-  auto: "Uses your saved OpenAI key if no plugin responds successfully.",
-  plugin: "Never uses your OpenAI key.",
+  auto: "Tries plugins in order, then saved OpenAI and Gemini keys. Only switches before audio starts.",
+  plugin: "Uses only the first detected plugin. Never uses saved keys.",
   "openai-api-key": "Ignores connection plugins.",
+  "gemini-api-key": "Audio goes directly to Google.",
 };
 
 const DEFAULT_SETTINGS: VoiceSettings = {
@@ -327,7 +330,7 @@ interface VoiceSettingsState {
   reload(): void;
   save(patch: Partial<VoiceSettings>): Promise<void>;
   /** Save a new API key, or remove the saved one with null. Resolves true when it worked. */
-  saveApiKey(apiKey: string | null): Promise<boolean>;
+  saveApiKey(apiKey: string | null, gemini?: boolean): Promise<boolean>;
 }
 
 function useVoiceSettings(): VoiceSettingsState {
@@ -382,12 +385,12 @@ function useVoiceSettings(): VoiceSettingsState {
   );
 
   const saveApiKey = useCallback(
-    async (apiKey: string | null) => {
+    async (apiKey: string | null, gemini = false) => {
       setSaving(true);
       setSaveError(null);
       try {
-        const { hasOpenaiApiKey } = await rpc.call("apiKey.set", { apiKey });
-        setSnapshot((current) => (current ? { ...current, hasOpenaiApiKey } : current));
+        const result = gemini ? await rpc.call("geminiApiKey.set", { apiKey }) : await rpc.call("apiKey.set", { apiKey });
+        setSnapshot((current) => current ? { ...current, ...result, nextStep: undefined } : current);
         return true;
       } catch (error) {
         setSaveError(errorText(error));
@@ -426,19 +429,31 @@ export function VoiceBehaviorSettings(_props: PluginSettingsSectionProps) {
   const values = state.snapshot ?? DEFAULT_SETTINGS;
   const locked = state.snapshot === null;
   const tagLabel = useId();
+  const family = state.snapshot?.family;
+  const unknownPlugin = !family && Boolean(state.snapshot?.detectedPlugins.length) && values.connection !== "openai-api-key";
+  const showGemini = family === "gemini" || unknownPlugin || values.connection === "gemini-api-key";
 
   return (
     <Card>
       <SettingsErrors state={state} />
-      <Row label="Voice" labelFor="vm-voice" description="Reads replies aloud.">
-        <Select
-          id="vm-voice"
-          value={values.voice}
-          options={VOICE_OPTIONS}
-          disabled={locked}
-          onChange={(voice) => void state.save({ voice })}
-        />
-      </Row>
+      {showGemini ? (
+        <Row label="Gemini voice" labelFor="vm-gemini-voice" description="Reads Gemini Live replies aloud.">
+          <Select id="vm-gemini-voice" value={values.geminiVoice ?? GEMINI_VOICES[0]}
+            options={GEMINI_VOICES.map((value) => ({ value, label: value }))} disabled={locked}
+            onChange={(geminiVoice) => void state.save({ geminiVoice })} />
+        </Row>
+      ) : null}
+      {!showGemini || unknownPlugin ? (
+        <Row label={unknownPlugin ? "OpenAI voice" : "Voice"} labelFor="vm-voice" description="Reads replies aloud.">
+          <Select
+            id="vm-voice"
+            value={values.voice}
+            options={VOICE_OPTIONS}
+            disabled={locked}
+            onChange={(voice) => void state.save({ voice })}
+          />
+        </Row>
+      ) : null}
       <Row
         label="Sidebar widget"
         labelFor="vm-widget-style"
@@ -490,46 +505,47 @@ type ConnectionStatus = { tone: "ok" | "warn"; label: string; detail: string };
 /** What a session would use right now, in a few words. */
 export function connectionStatus(snapshot: VoiceSettingsSnapshot): ConnectionStatus {
   const { connection, detectedPlugins, hasOpenaiApiKey } = snapshot;
-  const first = detectedPlugins[0];
-  if (connection !== "openai-api-key" && first) {
-    return {
-      tone: "ok",
-      label: `Plugin detected: ${first.pluginId}`,
-      detail: detectedPlugins.length > 1 ? MULTIPLE_PLUGINS_NOTE : "",
-    };
+  const first = connection.startsWith("plugin:")
+    ? detectedPlugins.find((p) => `plugin:${p.pluginId}` === connection) : detectedPlugins[0];
+  if (snapshot.nextStep) return { tone: "warn", label: "Connection needs attention", detail: snapshot.nextStep };
+  if ((connection === "auto" || connection.startsWith("plugin")) && first) {
+    return { tone: "ok", label: `Plugin detected: ${first.pluginId}`,
+      detail: connection === "auto" && detectedPlugins.length > 1 ? MULTIPLE_PLUGINS_NOTE : "" };
   }
-  if (connection !== "plugin" && hasOpenaiApiKey) {
+  if ((connection === "auto" || connection === "openai-api-key") && hasOpenaiApiKey) {
     return { tone: "ok", label: "OpenAI API key configured", detail: "Audio goes directly to OpenAI." };
   }
-  return {
-    tone: "warn",
-    label: "Not configured",
-    detail:
-      connection === "plugin"
-        ? "Install a connection plugin to start voice chats."
-        : connection === "openai-api-key"
-          ? "Add an OpenAI API key to start voice chats."
-          : "Install a connection plugin or add an OpenAI API key.",
-  };
+  if ((connection === "auto" || connection === "gemini-api-key") && snapshot.hasGeminiApiKey) {
+    return { tone: "ok", label: "Gemini API key configured", detail: "Audio goes directly to Google." };
+  }
+  return { tone: "warn", label: "Not configured", detail: connection.startsWith("plugin")
+    ? "Enable a realtime connection plugin in bb settings."
+    : connection === "openai-api-key" ? "Add an OpenAI API key in Voice Mode settings."
+    : connection === "gemini-api-key" ? "Add a Gemini API key in Voice Mode settings." : SETUP_STEP };
 }
 
 /** How the API key shows for the current mode: in full, behind a row, as a leftover, or not at all. */
 export function apiKeyDisclosure(snapshot: VoiceSettingsSnapshot): "open" | "collapsed" | "unused" | "hidden" {
   const { connection, detectedPlugins, hasOpenaiApiKey } = snapshot;
-  if (connection === "plugin") return hasOpenaiApiKey ? "unused" : "hidden";
+  if (connection === "gemini-api-key") return "hidden";
+  if (connection.startsWith("plugin")) return hasOpenaiApiKey ? "unused" : "hidden";
   if (connection === "openai-api-key") return "open";
   return detectedPlugins.length === 0 || hasOpenaiApiKey ? "open" : "collapsed";
 }
 
-function ApiKeyRow({ state, snapshot, nested }: { state: VoiceSettingsState; snapshot: VoiceSettingsSnapshot; nested?: boolean }) {
+function ApiKeyRow({ state, snapshot, nested, gemini = false }: {
+  state: VoiceSettingsState; snapshot: VoiceSettingsSnapshot; nested?: boolean; gemini?: boolean;
+}) {
   const [draft, setDraft] = useState("");
-  const saved = snapshot.hasOpenaiApiKey;
+  const saved = gemini ? snapshot.hasGeminiApiKey : snapshot.hasOpenaiApiKey;
+  const label = gemini ? "Gemini API key" : "OpenAI API key";
+  const id = gemini ? "vm-gemini-api-key" : "vm-openai-api-key";
   const badge = saved ? <span className="vm-settings-badge">Saved on host</span> : null;
 
   if (snapshot.secretStorageMode === "legacy-settings") {
     return (
       <Row
-        label="OpenAI API key"
+        label={label}
         nested={nested}
         inline
         description="Set or clear the key in Configuration above."
@@ -542,17 +558,17 @@ function ApiKeyRow({ state, snapshot, nested }: { state: VoiceSettingsState; sna
   const submit = async () => {
     const apiKey = draft.trim();
     if (!apiKey) return;
-    if (await state.saveApiKey(apiKey)) setDraft("");
+    if (await state.saveApiKey(apiKey, gemini)) setDraft("");
   };
 
   return (
     <Row
-      label="OpenAI API key"
-      labelFor="vm-openai-api-key"
+      label={label}
+      labelFor={id}
       nested={nested}
       wide
       description={
-        saved && snapshot.connection === "auto" && snapshot.detectedPlugins.length > 0
+        gemini ? "Stored on the bb host. Sent only to Google." : saved && snapshot.connection === "auto" && snapshot.detectedPlugins.length > 0
           ? "Fallback only. Audio goes directly to OpenAI if the plugin fails."
           : "Stored on the bb host. Sent only to OpenAI."
       }
@@ -566,13 +582,13 @@ function ApiKeyRow({ state, snapshot, nested }: { state: VoiceSettingsState; sna
         }}
       >
         <input
-          id="vm-openai-api-key"
+          id={id}
           className="vm-settings-input"
           type="password"
-          aria-describedby="vm-openai-api-key-description"
+          aria-describedby={`${id}-description`}
           autoComplete="off"
           spellCheck={false}
-          placeholder={saved ? "New key" : "sk-..."}
+          placeholder={saved ? "New key" : gemini ? "API key" : "sk-..."}
           value={draft}
           disabled={state.saving}
           onChange={(event) => setDraft(event.target.value)}
@@ -585,7 +601,7 @@ function ApiKeyRow({ state, snapshot, nested }: { state: VoiceSettingsState; sna
             type="button"
             className="vm-settings-btn"
             disabled={state.saving}
-            onClick={() => void state.saveApiKey(null)}
+            onClick={() => void state.saveApiKey(null, gemini)}
           >
             Remove
           </button>
@@ -603,6 +619,8 @@ export function VoiceConnectionSettings(_props: PluginSettingsSectionProps) {
   const [pluginsOpen, setPluginsOpen] = useState<boolean | null>(null);
   const keyPanel = useId();
   const pluginsPanel = useId();
+  const geminiPanel = useId();
+  const [geminiOpen, setGeminiOpen] = useState(false);
 
   if (!snapshot) {
     return (
@@ -616,7 +634,15 @@ export function VoiceConnectionSettings(_props: PluginSettingsSectionProps) {
   const status = connectionStatus(snapshot);
   const keyMode = apiKeyDisclosure(snapshot);
   const showKeyRow = keyMode === "open" || (keyMode === "collapsed" && keyOpen === true);
-  const showPlugins = snapshot.connection !== "openai-api-key";
+  const showPlugins = snapshot.connection === "auto" || snapshot.connection.startsWith("plugin");
+  const showGemini = snapshot.connection === "gemini-api-key" || (snapshot.connection === "auto" &&
+    (snapshot.hasGeminiApiKey || !snapshot.detectedPlugins.length || geminiOpen));
+  const options = [...CONNECTION_OPTIONS, ...snapshot.detectedPlugins.map(({ pluginId }) => ({
+    value: `plugin:${pluginId}` as const, label: pluginId,
+  }))];
+  if (!options.some(({ value }) => value === snapshot.connection)) {
+    options.push({ value: snapshot.connection, label: `${snapshot.connection.slice(7)} (unavailable)` });
+  }
   const pluginsExpanded = pluginsOpen ?? (snapshot.connection === "plugin" && snapshot.detectedPlugins.length === 0);
   const canRemove = snapshot.secretStorageMode === "file";
 
@@ -632,12 +658,12 @@ export function VoiceConnectionSettings(_props: PluginSettingsSectionProps) {
       <Row
         label="Connection mode"
         labelFor="vm-connection"
-        description={CONNECTION_DESCRIPTIONS[snapshot.connection]}
+        description={CONNECTION_DESCRIPTIONS[snapshot.connection] ?? "Uses only this plugin, even if it fails."}
       >
         <Select
           id="vm-connection"
           value={snapshot.connection}
-          options={CONNECTION_OPTIONS}
+          options={options}
           onChange={(connection) => void state.save({ connection })}
         />
       </Row>
@@ -674,6 +700,21 @@ export function VoiceConnectionSettings(_props: PluginSettingsSectionProps) {
         </Row>
       ) : null}
 
+      {snapshot.connection === "auto" && snapshot.detectedPlugins.length && !snapshot.hasGeminiApiKey ? (
+        <Disclosure label="Add fallback Gemini API key" open={geminiOpen} controls={geminiPanel}
+          onToggle={() => setGeminiOpen(!geminiOpen)} />
+      ) : null}
+      {showGemini ? (
+        <div id={geminiPanel} className="vm-settings-group">
+          <ApiKeyRow state={state} snapshot={snapshot} gemini nested={geminiOpen} />
+        </div>
+      ) : null}
+      {snapshot.connection.startsWith("plugin") && snapshot.hasGeminiApiKey ? (
+        <Row label="Saved Gemini API key" inline description={canRemove ? "Unused in plugin-only mode." : "Remove it in Configuration above."}>
+          {canRemove ? <button type="button" className="vm-settings-btn" disabled={state.saving}
+            onClick={() => void state.saveApiKey(null, true)}>Remove</button> : null}
+        </Row>
+      ) : null}
       {showPlugins ? (
         <Disclosure
           label="Browse connection plugins"
@@ -802,6 +843,8 @@ export function VoiceModelSelectRow({
 export function VoiceModeModelSettings(_props: PluginSettingsSectionProps) {
   const rpc = useRpc<typeof voiceModeRpcContract>();
   const [selection, setSelection] = useState<VoiceModelSelection | null>(null);
+  const [geminiOnly, setGeminiOnly] = useState(false);
+  const [needsSetup, setNeedsSetup] = useState(false);
   const [realtimeCatalog, setRealtimeCatalog] = useState<ScopeCatalogState>(EMPTY_CATALOG);
   const [transcribeCatalog, setTranscribeCatalog] = useState<ScopeCatalogState>(EMPTY_CATALOG);
   const [delegationCatalog, setDelegationCatalog] = useState<ScopeCatalogState>(EMPTY_CATALOG);
@@ -848,10 +891,20 @@ export function VoiceModeModelSettings(_props: PluginSettingsSectionProps) {
         if (request !== catalogRequest.current) return;
         const errors: string[] = [];
         if (rt.status === "fulfilled") {
+          setNeedsSetup(false);
+          setGeminiOnly(rt.value.family === "gemini");
           setRealtimeCatalog({ models: rt.value.models, latestModelsOnly: Boolean(rt.value.latestModelsOnly) });
         } else {
           setRealtimeCatalog((prev) => ({ ...prev, failed: true }));
           errors.push(errorText(rt.reason));
+          // A connector can support voice without publishing a catalog. Keep
+          // the right family on screen and don't repeat Connection's setup step.
+          void rpc.call("settings.get", null).then((snapshot) => {
+            if (request !== catalogRequest.current) return;
+            setGeminiOnly(snapshot.family === "gemini" || snapshot.connection === "gemini-api-key");
+            setNeedsSetup(Boolean(snapshot.nextStep) && !snapshot.detectedPlugins.length &&
+              !snapshot.hasOpenaiApiKey && !snapshot.hasGeminiApiKey);
+          }).catch(() => {});
         }
         if (stt.status === "fulfilled") {
           setTranscribeCatalog({ models: stt.value.models, latestModelsOnly: Boolean(stt.value.latestModelsOnly) });
@@ -896,6 +949,11 @@ export function VoiceModeModelSettings(_props: PluginSettingsSectionProps) {
   // so a change to either makes the ones on screen (and their errors) stale.
   // The backend says when that happens; the key itself never reaches the page.
   useRealtime(CONNECTION_SETTINGS_CHANNEL, () => {
+    setRealtimeCatalog(EMPTY_CATALOG);
+    setTranscribeCatalog(EMPTY_CATALOG);
+    setDelegationCatalog(EMPTY_CATALOG);
+    setGeminiOnly(false);
+    setNeedsSetup(false);
     reload(false);
   });
 
@@ -945,6 +1003,9 @@ export function VoiceModeModelSettings(_props: PluginSettingsSectionProps) {
     if (advancedCalledFor) setAdvancedPinned(null);
   }, [advancedCalledFor]);
   const advancedOpen = advancedPinned ?? advancedCalledFor;
+  const geminiModels = realtimeCatalog.models.filter((m) => isGeminiModel(m.id));
+  const openaiModels = realtimeCatalog.models.filter((m) => !isGeminiModel(m.id));
+  if (needsSetup) return <Card><Message>Model choices appear after setup.</Message></Card>;
 
   return (
     <Card>
@@ -969,53 +1030,63 @@ export function VoiceModeModelSettings(_props: PluginSettingsSectionProps) {
       {catalogError ? <Message tone="error">{catalogError}</Message> : null}
       {saveError ? <Message tone="error">{saveError}</Message> : null}
 
-      <VoiceModelSelectRow
-        id="vm-realtime-model"
-        label="Realtime voice model"
-        description="Overrides the connection plugin default when supported."
-        value={current.realtimeModel}
-        catalog={realtimeCatalog}
-        loading={loading}
-        disabled={locked}
-        emptyOptionLabel={`Connection default (${DEFAULT_REALTIME_MODEL})`}
-        onChange={(realtimeModel) => void save({ realtimeModel })}
-      />
+      {geminiOnly || geminiModels.length ? (
+        <VoiceModelSelectRow id="vm-gemini-model" label="Gemini Live model"
+          description="Uses Gemini’s built-in transcription." value={current.geminiModel ?? ""}
+          catalog={{ ...realtimeCatalog, models: geminiModels }} loading={loading} disabled={locked}
+          emptyOptionLabel="Connection default" onChange={(geminiModel) => void save({ geminiModel })} />
+      ) : null}
+      {!geminiOnly ? (
+        <>
+          <VoiceModelSelectRow
+            id="vm-realtime-model"
+            label="Realtime voice model"
+            description="Overrides the connection plugin default when supported."
+            value={current.realtimeModel}
+            catalog={{ ...realtimeCatalog, models: openaiModels }}
+            loading={loading}
+            disabled={locked}
+            emptyOptionLabel="Connection default"
+            onChange={(realtimeModel) => void save({ realtimeModel })}
+          />
 
-      <Disclosure
-        label="Advanced model overrides"
-        summary={overrides.length > 0 ? overrides.join(" · ") : "Using defaults"}
-        open={advancedOpen}
-        controls={advancedPanel}
-        onToggle={() => setAdvancedPinned(!advancedOpen)}
-      />
-      {advancedOpen ? (
-        <div id={advancedPanel} className="vm-settings-group">
-          <VoiceModelSelectRow
-            id="vm-transcribe-model"
-            label="Input transcription model"
-            description="Converts speech to text in GPT-Realtime sessions."
-            hint={/^gpt-live/i.test(current.realtimeModel) ? "Ignored by GPT-Live models." : undefined}
-            value={current.transcribeModel}
-            catalog={transcribeCatalog}
-            loading={loading}
-            disabled={locked}
-            nested
-            onChange={(transcribeModel) => void save({ transcribeModel })}
+          <Disclosure
+            label="Advanced model overrides"
+            summary={overrides.length > 0 ? overrides.join(" · ") : "Using defaults"}
+            open={advancedOpen}
+            controls={advancedPanel}
+            onToggle={() => setAdvancedPinned(!advancedOpen)}
           />
-          <VoiceModelSelectRow
-            id="vm-delegation-model"
-            label="Delegation backend model"
-            description="Calls agent tools for GPT-Live."
-            hint={/^gpt-realtime/i.test(current.realtimeModel) ? "Only used by GPT-Live models." : undefined}
-            value={current.delegationModel}
-            catalog={delegationCatalog}
-            loading={loading}
-            disabled={locked}
-            nested
-            emptyOptionLabel="Auto (fastest OpenAI model)"
-            onChange={(delegationModel) => void save({ delegationModel })}
-          />
-        </div>
+          {advancedOpen ? (
+            <div id={advancedPanel} className="vm-settings-group">
+              <VoiceModelSelectRow
+                id="vm-transcribe-model"
+                label="Input transcription model"
+                description="Converts speech to text in GPT-Realtime sessions."
+                hint={/^gpt-live/i.test(current.realtimeModel) ? "Ignored by GPT-Live models." : undefined}
+                value={current.transcribeModel}
+                catalog={transcribeCatalog}
+                loading={loading}
+                disabled={locked}
+                nested
+                onChange={(transcribeModel) => void save({ transcribeModel })}
+              />
+              <VoiceModelSelectRow
+                id="vm-delegation-model"
+                label="Delegation backend model"
+                description="Calls agent tools for GPT-Live."
+                hint={/^gpt-realtime/i.test(current.realtimeModel) ? "Only used by GPT-Live models." : undefined}
+                value={current.delegationModel}
+                catalog={delegationCatalog}
+                loading={loading}
+                disabled={locked}
+                nested
+                emptyOptionLabel="Auto (fastest OpenAI model)"
+                onChange={(delegationModel) => void save({ delegationModel })}
+              />
+            </div>
+          ) : null}
+        </>
       ) : null}
     </Card>
   );
