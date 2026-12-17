@@ -37,6 +37,12 @@ Pin `plugin:<id>`, `plugin` (first only), `openai-api-key` or `gemini-api-key`
 for no fallback. A chat sign-in or file transcription alone isn't a connector.
 If none is configured, add an OpenAI or Gemini key under Connection.
 
+In 0.4.0, Models reads only the selected source. A missing catalog does not
+mean the connector cannot start a session. Leave the connection default
+selected or refresh Models. On a connector that supports both families,
+the last individual model choice selects the family. After a disconnect,
+check the thread for an earlier handoff before you repeat any work.
+
 `voice` and `realtimeModel` apply to OpenAI Realtime or GPT-Live;
 `transcribeModel` and `delegationModel` are their respective advanced options.
 Gemini Live uses `geminiVoice`, `geminiModel` and native transcription.

@@ -29,6 +29,8 @@ agent is done, and stops talking the moment you talk over it.
 
 ## Setup
 
+Version 0.4.0 supports Gemini Live alongside OpenAI Realtime and GPT-Live.
+
 Try the waveform first. **Automatic** uses installed realtime connectors without
 extra setup. If none is available, add an OpenAI or Gemini API key under
 **Settings → Plugins → Voice Mode → Connection**. No particular plugin is required.
@@ -53,7 +55,7 @@ A chat sign-in or a dictation service is not a realtime connection.
 
 Discovery is not a health check. In Automatic, a failed RPC, invalid connection,
 setup timeout, rejection or disconnect before `READY` advances to the next
-candidate. The last plugin gets one credential refresh on a socket failure.
+candidate. The last plugin gets one credential refresh on a socket or protocol error.
 The browser starts the microphone only after setup succeeds. **Once ready,
 Voice Mode never changes providers**: losing the connection ends the chat.
 
@@ -109,7 +111,10 @@ own secret setting and is edited in the Configuration field above the
 sections.
 
 Settings saved by an earlier version (with `bb plugin config voice-mode`) move
-over by themselves the first time this version loads.
+over automatically. On bb 0.52, legacy Configuration fields can appear on
+first load, even on a fresh install. bb only exposes declared settings, so
+Voice Mode registers them once to check for preferences and keys to migrate.
+After migration, those fields disappear on the next plugin load.
 
 ### Connection plugins
 
@@ -121,12 +126,17 @@ speech and tools over `BidiGenerateContent`. Duplex (Live Interactions),
 translation and transcription-only models are excluded, even if a catalog
 labels them Live. Headers and endpoints are used only for that connector.
 
-Voice Mode asks for the default connection first, without a model, and only
-requests an override for the protocol it received. A connector may decline
-model overrides. A discoverable `models.list` on the **same plugin** can supply
-model choices. A chat catalog alone is not a connector. When the protocol isn't
-known yet, the two families have separate controls. Pin a connector to see its
-own model list. Direct key modes query only that provider's model catalog.
+Voice Mode asks for the default connection first, without a model. A connector
+can declare both families or list both in its realtime catalog. In that case,
+the last model you pick selects the family without erasing your other choice.
+If you saved both together, the connector's default family breaks the tie.
+Single-family connectors receive only their own overrides. A connector may
+decline an override.
+
+**Models** uses only the selected connector's `models.list` or the selected
+key's catalog. A missing or failed catalog never triggers a request with a
+fallback key. If a connector has no catalog, leave the model at its default.
+A chat catalog alone is not a realtime connection.
 
 **Realtime Gateway** — runs sessions through a Vercel AI Gateway key, so voice
 bills to one gateway account and the bb host never needs an OpenAI key:
@@ -145,8 +155,9 @@ session sends tool results over `toolResponse`; turn updates wait for the
 model to finish speaking. Verbatim forwarding assembles transcription deltas.
 If a tool call arrives before the transcription, Voice Mode waits up to 1.5
 seconds for speech and declines the call if none arrives. Interruption stops
-playback and discards any pending call that hasn't run. Stopping speech can't
-undo work already sent to the agent.
+playback without losing your new words. A status check can precede a send or
+stop. Turn completion does not cancel a tool call. Stopping speech cannot undo
+work already sent to the agent.
 
 ## GPT-Live
 
@@ -165,6 +176,10 @@ never triggers a tool. GPT-Live streams silent audio while idle, so Voice Mode
 drops silent frames after a 400 ms hangover. Silent frames do not reset the idle timeout.
 
 ## Use
+
+The pill shows when a request reaches the agent, fails to send or needs your
+input in bb. If the backend restarts, start a new voice chat. Check the thread
+before repeating a request: the agent can keep working after a disconnect.
 
 - Empty composer with the agent idle → click the waveform ("Start new voice
   chat"), or press **Ctrl+Shift+V** (Codex's shortcut) any time, including
