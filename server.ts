@@ -104,6 +104,7 @@ const LIVE_CLOSE_WAIT_MS = 1500;
 export const VOICE_PREFIX = "[Voice Mode] ";
 /** Most recent utterances one send can forward (a request plus its clarifications). */
 const MAX_UTTERANCES = 5;
+const utteranceCount = (value: unknown) => Math.min(MAX_UTTERANCES, Math.max(1, Math.floor(Number(value) || 1)));
 /** How long a send waits for the user's words to finish transcribing. */
 const TRANSCRIPT_WAIT_MS = 10_000;
 /** Transcript timestamps can trail the delegation's offset slightly. */
@@ -175,11 +176,14 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+export type Confirmation = { id: string; name: string; message: string; heard: string };
+
 /** Messages the backend sends to the browser. */
 export type ServerToBrowser =
   | { type: "READY"; inputHz: number; outputHz: number }
   | { type: "AUDIO"; base64Data: string; pts?: number }
   | { type: "INTERRUPTION" }
+  | { type: "CONFIRMATION"; request: Confirmation | null }
   | { type: "TRANSCRIPT"; role: "user" | "assistant"; text: string }
   | { type: "TOOL"; name: string; detail: string }
   | { type: "AGENT_STATUS"; status: string }
@@ -187,7 +191,10 @@ export type ServerToBrowser =
   | { type: "ENDED" };
 
 /** Messages the browser sends to the backend. */
-export type BrowserToServer = { type: "AUDIO"; base64Data: string } | { type: "END" };
+export type BrowserToServer =
+  | { type: "AUDIO"; base64Data: string }
+  | { type: "CONFIRM" | "CANCEL"; requestId: string }
+  | { type: "END" };
 
 type DelegationChoice = { model: string; reasoningEffort?: string };
 
@@ -887,6 +894,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (closed) return;
       // Best effort (toBrowser never throws). Everything after it runs whatever
       // state the browser socket is in: the upstream socket is a paid API.
+      gemini?.close();
       toBrowser({ type: "ENDED" });
       closed = true;
       if (idleTimer) clearInterval(idleTimer);
@@ -894,7 +902,6 @@ export default async function plugin(bb: BbPluginApi) {
       if (commentaryTimer) clearTimeout(commentaryTimer);
       commentaryTimer = null;
       clearTimeout(handshake);
-      gemini?.close();
       for (const item of claimed.values()) for (const wake of item.wake.splice(0)) wake();
       liveTracker.close();
       const watching = watchers.get(threadId);
@@ -1052,7 +1059,7 @@ export default async function plugin(bb: BbPluginApi) {
             if (!text) return "Not sent: nothing the user said is waiting to be sent.";
             if (cutoff === undefined || !liveTracker.hasSpeechAfter(cutoff)) sendsAllowed -= 1;
           } else {
-            const count = Math.min(MAX_UTTERANCES, Math.max(1, Math.floor(Number(args.utterances) || 1)));
+            const count = utteranceCount(args.utterances);
             const picked = utterances.slice(-count);
             if (!picked.length) return "Not sent: nothing the user said is waiting to be sent.";
             sendsAllowed -= 1;
@@ -1073,6 +1080,9 @@ export default async function plugin(bb: BbPluginApi) {
             if (!text) return "Not sent: the user's words couldn't be transcribed. Ask them to say it again.";
           }
           let previous: { awaiting: boolean; settled: number; events: number } | undefined;
+          if (gemini && text.length > MAX_INSTRUCTION_CHARS) {
+            return "Not sent: the instruction is too long. Ask the user to split it into shorter requests.";
+          }
           try {
             const { prefixMessages } = await loadSettings();
             if (closed || !valid()) return "Session closed.";
@@ -1467,6 +1477,15 @@ export default async function plugin(bb: BbPluginApi) {
     function startGemini() {
       return new GeminiSession({
         send: toUpstream, browser: toBrowser,
+        notice: (text) => queueUpdate(`[bb update] Voice Mode: ${text}`),
+        rewritten: messageText === "rewritten",
+        takeContext(count) {
+          // Freeze the same prior utterances as runTool, without making a
+          // declined proposal available to a later multi-utterance send.
+          const prior = utterances.splice(0);
+          return prior.slice(Math.max(0, prior.length + 1 - utteranceCount(count)))
+            .map((u) => u.text).filter(Boolean).join("\n");
+        },
         active(value) {
           lastActivity = Date.now();
           responseActive = value;
@@ -1723,6 +1742,10 @@ export default async function plugin(bb: BbPluginApi) {
             );
           }
         } else if (message.type === "END") shutdown();
+        else if (ready && !closed && (message.type === "CONFIRM" || message.type === "CANCEL") &&
+            typeof message.requestId === "string") {
+          gemini?.decide(message.type, message.requestId);
+        }
       },
       onClose() {
         browser = null;

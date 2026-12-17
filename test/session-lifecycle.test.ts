@@ -71,6 +71,42 @@ afterEach(async () => {
 });
 
 describe("VoiceSession lifecycle", () => {
+  it("starts and returns to the off state with an explicit empty confirmation", async () => {
+    const session = sessionFor("thr_empty_prompt");
+    expect(session.state.confirmation).toBeNull();
+    await session.start();
+    expect(session.state.confirmation).toBeNull();
+    await session.stop();
+    expect(session.state.confirmation).toBeNull();
+  });
+
+  it.each(["disconnect", "end", "stop"])("routes only current confirmation controls and clears on %s", async (reason) => {
+    const session = sessionFor("thr_prompt");
+    await session.start();
+    const socket = sockets.at(-1)!;
+    await socket.onmessage({ data: READY });
+    const show = (id: string) => socket.onmessage({ data: JSON.stringify({
+      type: "CONFIRMATION", request: { id, name: "send_to_agent", message: "run tests", heard: "run tests" },
+    }) });
+    await show("first");
+    await show("second");
+    session.decide("CONFIRM", "first");
+    session.decide("CANCEL", "second");
+    await socket.onmessage({ data: JSON.stringify({ type: "CONFIRMATION", request: null }) });
+    expect(session.state.confirmation).toBeNull();
+    await show("third");
+    session.decide("CONFIRM", "third");
+    expect(socket.sent.map((s) => JSON.parse(s))).toEqual([
+      { type: "CANCEL", requestId: "second" }, { type: "CONFIRM", requestId: "third" },
+    ]);
+    if (reason === "disconnect") socket.onclose({ code: 1006, reason: "" });
+    if (reason === "end") await socket.onmessage({ data: JSON.stringify({ type: "ENDED" }) });
+    if (reason === "stop") await session.stop();
+    expect(session.state.confirmation).toBeNull();
+    session.decide("CONFIRM", "third");
+    expect(socket.sent.filter((s) => s.includes("CONFIRM"))).toHaveLength(1);
+  });
+
   it.each(["{", JSON.stringify({ type: "AUDIO", base64Data: "%%%" })])("closes on malformed frame %s", async (data) => {
     const session = sessionFor("thr_badframe");
     await session.start();

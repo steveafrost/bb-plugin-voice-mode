@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1
+
+- Gemini Live asks for confirmation if a transcript has no final marker. Check the request in Voice Mode and choose Confirm or Cancel. A spoken “yes” works only when Gemini marks it as final. A timeout never approves a request.
+- When you interrupt Gemini, the end of its previous reply no longer clears your new request.
+
 ## 0.4.0
 
 Voice Mode now supports Gemini Live alongside OpenAI Realtime and GPT-Live.

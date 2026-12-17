@@ -61,6 +61,7 @@ vi.mock("../session", () => ({
     return () => void host.listeners.delete(listener);
   },
   undockedSession: () => host.session,
+  confirmationSession: () => host.session,
 }));
 
 vi.mock("../level-wave", () => ({ LevelWave: () => null }));
@@ -113,6 +114,34 @@ beforeEach(async () => {
 afterEach(() => {
   act(() => root.unmount());
   container.remove();
+});
+
+describe("confirmation overlay", () => {
+  it.each([
+    ["send_to_agent", "Send to agent", "Complete request"],
+    ["stop_agent", "Stop agent", "Spoken words"],
+    ["get_agent_status", "Check agent status", "Spoken words"],
+  ])("shows the exact %s action and sends only the current revision", async (name, action, detail) => {
+    const Overlay = host.overlays.get("voice-mode-confirmation") as ComponentType;
+    await act(async () => root.render(<Overlay />));
+    const decide = vi.fn();
+    const show = (id: string) => {
+      const state = { ...STATE, confirmation: { id, name, heard: "Spoken words", message: "Complete request" } };
+      return setSession({ ...SESSION, state, getState: () => state, decide });
+    };
+    await show("one");
+    const status = container.querySelector('[role="status"]');
+    expect(status?.textContent).toContain(action);
+    expect(status?.textContent).toContain(detail);
+    const buttons = () => Array.from(container.querySelectorAll("button"));
+    expect(buttons().map((b) => b.textContent)).toEqual(["Cancel", "Confirm"]);
+    buttons()[0]!.click();
+    await show("two");
+    buttons()[1]!.click();
+    expect(decide.mock.calls).toEqual([["CANCEL", "one"], ["CONFIRM", "two"]]);
+    await setSession(null);
+    expect(buttons()).toEqual([]);
+  });
 });
 
 describe("the settings page", () => {
