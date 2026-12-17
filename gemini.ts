@@ -122,13 +122,15 @@ export class GeminiSession {
       this.turnCalls.delete(id);
       this.inFlight.delete(id);
     }
-    if (toolCallCancellation?.ids.length && !this.turnCalls.size && this.outputStart === undefined &&
+    // Filler audio or captions can precede the final cancellation without
+    // a turnComplete. An interruption below handles its own speech boundary.
+    if (toolCallCancellation?.ids.length && !this.turnCalls.size && !content?.interrupted &&
         (this.waitingToIdle || this.deadline)) {
       this.reset();
       this.finishResponse();
     }
     if (content?.interrupted) {
-      const next = this.input.slice(this.outputStart ?? (this.consumed ? this.input.length : 0));
+      const next = this.input.slice(this.outputStart ?? 0);
       const finished = this.finished;
       if (this.pending.size) void this.flush(false);
       this.reset();
@@ -203,11 +205,14 @@ export class GeminiSession {
       const valid = () => !this.closed && !this.cancelled.has(id);
       let result = "Not allowed: wait for the user to speak.";
       if (allowed && !this.consumed && valid()) {
-        if (name === "send_to_agent" || name === "stop_agent") this.consumed = true;
+        if (name === "send_to_agent" || name === "stop_agent") {
+          // The action can precede Gemini's first audio or caption.
+          this.outputStart ??= this.input.length;
+          this.consumed = true;
+        }
         this.inFlight.add(id);
         try { result = await this.bridge.tool(name, args ?? {}, valid); }
         catch { result = "The agent tool failed."; }
-
       }
       return { id, name, response: { result } };
     }));

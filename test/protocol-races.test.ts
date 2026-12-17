@@ -121,6 +121,20 @@ describe("Gemini Live", () => {
     expect(resp?.response?.result).toMatch(/was stopped/);
   });
 
+  it.each(["send_to_agent", "stop_agent"])("keeps only new speech after %s before any model output", async (name) => {
+    const { harness, socket } = await startSession();
+    socket.content({ inputTranscription: { text: "first request", finished: true } });
+    socket.call("initial", name, {});
+    await tick(10);
+    expect(harness.sdk.callsTo(name === "send_to_agent" ? "threads.send" : "threads.stop")).toHaveLength(1);
+
+    socket.content({ inputTranscription: { text: "actually run tests" } });
+    socket.content({ interrupted: true });
+    socket.call("barge-in", "send_to_agent", {});
+    await tick(1600);
+    expect(harness.sdk.callsTo("threads.send").at(-1)?.[0]).toMatchObject({ input: [{ text: "actually run tests" }] });
+  });
+
   it("allows a status check before a send", async () => {
     const { harness, socket } = await startSession();
     socket.content({ inputTranscription: { text: "check status and if idle run tests", finished: true } });
@@ -162,6 +176,25 @@ describe("Gemini Live", () => {
     releaseSend();
     await tick(10);
     expect(socket.sent.filter((m) => "toolResponse" in m)).toHaveLength(action === "complete" ? 1 : 0);
+  });
+
+  it.each(["audio", "transcript"])("resumes readback only after the last cancellation despite filler %s", async (kind) => {
+    const { harness, socket } = await startSession({ status: "active" });
+    socket.content({ inputTranscription: { text: "check progress" } });
+    socket.content(kind === "audio"
+      ? { modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: "AAAA" } }] } }
+      : { outputTranscription: { text: "Checking…" } });
+    socket.call("first", "get_agent_status", {});
+    socket.call("second", "get_agent_status", {});
+    socket.emit({ toolCallCancellation: { ids: ["first"] } }, true);
+    await harness.emitThreadEvent("thread.idle", { thread: thread("idle"), lastAssistantText: "Build finished." });
+    const updates = () => socket.sent.filter((m) => m.clientContent?.turns?.[0]?.parts?.[0]?.text?.includes("Build finished."));
+    await tick(100);
+    expect(updates()).toHaveLength(0);
+    socket.emit({ toolCallCancellation: { ids: ["second"] } }, true);
+    await tick(2000);
+    expect(updates()).toHaveLength(1);
+    expect(socket.sent.some((m) => m.toolResponse)).toBe(false);
   });
 
   it("resumes readback after standalone cancellation", async () => {
@@ -299,6 +332,38 @@ describe("OpenAI Realtime", () => {
 });
 
 describe("GPT-Live", () => {
+  it.each([2450, undefined])("keeps a newer user delegation separate from a pending follow-up (offset %s)", async (offset_ms) => {
+    const { harness, socket } = await startSession({ protocol: "live" });
+    const response = (delegation_id: string, type: string, id: string) =>
+      socket.emit({ type: "response.event", delegation_id, event: { type, response: { id } } });
+    const call = (delegation_id: string, call_id: string, name: string) => socket.emit({
+      type: "response.event", delegation_id,
+      event: { type: "response.output_item.done", item: { type: "function_call", call_id, name, arguments: "{}" } },
+    });
+    socket.emit({ type: "session.input_transcript.delta", delta: "status", start_ms: 100, end_ms: 200 });
+    socket.emit({ type: "session.delegation.created", delegation: { id: "del_1" }, offset_ms: 250 });
+    response("del_1", "response.created", "r1");
+    call("del_1", "status", "get_agent_status");
+    await tick(20);
+    socket.emit({ type: "session.input_transcript.delta", delta: "run tests", start_ms: 2000, end_ms: 2400 });
+    socket.emit({ type: "session.delegation.created", delegation: { id: "del_2" }, offset_ms });
+    response("del_1", "response.completed", "r1");
+    await tick(20);
+    expect(socket.sent.some((m) => m.type === "response.create")).toBe(true);
+
+    response("del_2", "response.created", "r2");
+    response("del_1", "response.created", "follow-up");
+    call("del_1", "blocked", "send_to_agent");
+    response("del_1", "response.completed", "follow-up");
+    call("del_2", "allowed", "send_to_agent");
+    response("del_2", "response.completed", "r2");
+    await tick(2000);
+    const output = (id: string) => socket.sent.find((m) => m.item?.call_id === id)?.item.output;
+    expect(output("blocked")).toMatch(/Not allowed: tool follow-up/);
+    expect(output("allowed")).toMatch(/^Sent to the agent/);
+    expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
+  });
+
   it.each([undefined, "mismatch", "new"])("releases follow-up waits for delegation %s", async (delegation_id) => {
     const { harness, browser, socket } = await startSession({ protocol: "live" });
 

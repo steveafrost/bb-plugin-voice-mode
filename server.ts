@@ -735,7 +735,8 @@ export default async function plugin(bb: BbPluginApi) {
     let pendingFollowUp: { eventId: string; delegationId: string } | null = null;
     const pendingContinuations = new Map<string, number>();
     const followUpRefusals = new Map<string, number>();
-    const delegationOffsets = new Map<string, number>();
+    // Presence identifies a user delegation even if the provider omits its offset.
+    const delegationOffsets = new Map<string, number | undefined>();
     const pendingCommentaries = new Set<string>();
     let commentaryTimer: ReturnType<typeof setTimeout> | null = null;
     let lastUserTranscriptAt = Number.NEGATIVE_INFINITY;
@@ -1233,7 +1234,10 @@ export default async function plugin(bb: BbPluginApi) {
       switch (nested.type) {
         case "response.created": {
           const locked = followUpLocks.delete(delegationId);
-          const isFollowUp = locked || pendingFollowUp !== null;
+          // A newer user delegation can start before the older response
+          // finishes and requests a continuation. Only infer a follow-up
+          // for missing or unrecognized IDs, never for another user turn.
+          const isFollowUp = locked || (pendingFollowUp !== null && !delegationOffsets.has(delegationId));
           // An older, superseded follow-up must not unlock the current one.
           if (!locked || pendingFollowUp?.delegationId === delegationId) pendingFollowUp = null;
           const id = responseKey || delegationId || eventId();
@@ -1359,7 +1363,7 @@ export default async function plugin(bb: BbPluginApi) {
               pendingFollowUp = null;
               respondLive();
             }
-            if (offset !== undefined) delegationOffsets.set(delegation.id, offset);
+            delegationOffsets.set(delegation.id, offset);
             undelegatedSpeech = offset !== undefined && liveTracker.hasSpeechAfter(offset + DELEGATION_SPEECH_SLACK_MS);
           }
           break;
