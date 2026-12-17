@@ -113,7 +113,10 @@ export class GeminiSession {
   private caption = "";
   // ASR can start the next request before the interruption marker arrives.
   private outputStart: number | undefined;
-  private interruptedResponse = false;
+  private interruptedResponses = 0;
+  private afterCancellation = false;
+  private deferredCompletion = false;
+  private blockAffirmativeThrough = -1;
   private proposal?: Proposal;
   private seen = new Set<string>();
   private turnCalls = new Set<string>();
@@ -135,8 +138,15 @@ export class GeminiSession {
     this.pending.clear();
   }
 
+  private invalidateProposal() {
+    if (!this.proposal) return;
+    this.blockAffirmativeThrough = this.turn + 1;
+    this.proposal = undefined;
+  }
+
   private reset() {
-    this.turn++;
+    if (!this.interruptedResponses && !this.afterCancellation) this.turn++;
+    this.deferredCompletion = false;
     this.outputStart = undefined;
     this.turnCalls.clear();
     this.input = this.caption = "";
@@ -151,7 +161,6 @@ export class GeminiSession {
     let cancelledTurn = false;
     for (const id of toolCallCancellation?.ids ?? []) {
       this.cancelled.add(id);
-      if (this.proposal?.id === id) this.proposal = undefined;
       this.pending.delete(id);
       if (this.turnCalls.delete(id)) cancelledTurn = true;
       this.inFlight.delete(id);
@@ -160,23 +169,29 @@ export class GeminiSession {
     // that owns the cancelled calls may release its speech and idle state.
     if (content?.interrupted || (cancelledTurn && !this.turnCalls.size)) {
       // If cancellation came first, all remaining input is already new.
-      const next = this.interruptedResponse ? this.input :
+      const next = this.interruptedResponses || this.afterCancellation ? this.input :
         this.outputStart === undefined ? "" : this.input.slice(this.outputStart);
       const finished = this.finished;
       if (this.pending.size) void this.flush(false);
       for (const id of this.turnCalls) if (this.inFlight.delete(id)) this.cancelled.add(id);
-      this.proposal = undefined;
+      this.invalidateProposal();
       this.bridge.takeContext(1);
       this.reset();
       this.input = next;
       this.finished = Boolean(next) && finished;
-      this.interruptedResponse = true;
-      if (content?.interrupted) this.bridge.browser({ type: "INTERRUPTION" });
+      this.afterCancellation = !content?.interrupted;
+      if (content?.interrupted) {
+        this.interruptedResponses++;
+        this.bridge.browser({ type: "INTERRUPTION" });
+      }
       this.waitingToIdle = false;
       this.bridge.active(Boolean(next));
     } else if (this.waitingToIdle && !this.inFlight.size) {
       this.finishResponse();
     }
+    // A late cancellation can reference the preceding proposal without
+    // cancelling this turn. The interruption marker may still follow it.
+    if (this.proposal && this.cancelled.has(this.proposal.id)) this.invalidateProposal();
     const input = content?.inputTranscription;
     if (input) {
       if (input.text) {
@@ -198,7 +213,7 @@ export class GeminiSession {
     if (!content?.interrupted) {
       if (content?.outputTranscription?.text) {
         this.waitingToIdle = false;
-        this.interruptedResponse = false;
+        this.startResponse();
         this.outputStart ??= this.input.length;
         this.caption += content.outputTranscription.text;
         this.bridge.browser({ type: "TRANSCRIPT", role: "assistant", text: this.caption });
@@ -206,7 +221,7 @@ export class GeminiSession {
       for (const { inlineData } of content?.modelTurn?.parts ?? []) {
         if (!inlineData?.mimeType.startsWith("audio/pcm")) continue;
         this.waitingToIdle = false;
-        this.interruptedResponse = false;
+        this.startResponse();
         this.outputStart ??= this.input.length;
         this.bridge.active(true);
         this.bridge.browser({ type: "AUDIO", base64Data: inlineData.data });
@@ -214,32 +229,53 @@ export class GeminiSession {
     }
     for (const call of toolCall?.functionCalls ?? []) {
       if (this.cancelled.has(call.id) || this.seen.has(call.id)) continue;
-      this.interruptedResponse = false;
+      this.startResponse();
       this.seen.add(call.id);
       this.turnCalls.add(call.id);
       this.pending.set(call.id, { ...call, inputLength: this.input.length });
     }
-    if (this.pending.size && (toolCall || input)) {
+    if (content?.turnComplete && (this.interruptedResponses || this.afterCancellation)) {
+      // Each interruption owns one completion. A preceding cancellation
+      // protects the same speech, but does not count as another interruption.
+      if (this.interruptedResponses > 0) this.interruptedResponses--;
+      this.afterCancellation = false;
+      return;
+    }
+
+    if (content?.turnComplete) this.deferredCompletion = true;
+    if (this.pending.size && (toolCall || input || content?.turnComplete)) {
       this.waitingToIdle = false;
       this.bridge.active(true);
       clearTimeout(this.timer);
       this.deadline ||= Date.now() + 1500;
-      if (this.finished || this.consumed) void this.flush();
-      else this.timer = setTimeout(() => void this.flush(), Math.min(this.input ? 300 : 1500, this.deadline - Date.now()));
-    }
-    if (content?.turnComplete) {
-      // Only the old model response ended. New ASR may already span
-      // several frames. New output or a new tool supersedes this marker.
-      if (this.interruptedResponse) {
-        this.interruptedResponse = false;
+      const confirming = [...this.pending.values()].some((call) => call.name === confirmationTool.name);
+      // "Yes" can be the start of a correction. Model completion is not
+      // ASR completion; keep the original deadline even across late chunks.
+      if (!this.finished && !this.consumed && (confirming || !this.deferredCompletion)) {
+        const remaining = this.deadline - Date.now();
+        const delay = confirming || !this.input ? remaining : Math.min(300, remaining);
+        this.timer = setTimeout(() => this.flushPending(), delay);
         return;
       }
-      if (this.pending.size) void this.flush();
-      if (this.proposal && this.proposal.turn !== this.turn) this.proposal = undefined;
-      else if (this.finished && this.input.trim() && !this.consumed) this.bridge.speech(`gemini-${this.turn}`, this.input);
-      this.reset();
-      this.finishResponse();
-    }
+      this.flushPending();
+    } else if (content?.turnComplete) this.endTurn();
+  }
+
+  private startResponse() {
+    this.interruptedResponses = 0;
+    this.afterCancellation = false;
+  }
+
+  private flushPending() {
+    void this.flush();
+    if (this.deferredCompletion) this.endTurn();
+  }
+
+  private endTurn() {
+    if (this.proposal && this.proposal.turn !== this.turn) this.invalidateProposal();
+    else if (this.finished && this.input.trim() && !this.consumed) this.bridge.speech(`gemini-${this.turn}`, this.input);
+    this.reset();
+    this.finishResponse();
   }
 
   private finishResponse() {
@@ -271,19 +307,23 @@ export class GeminiSession {
       !(confirming && draft && this.cancelled.has(draft.id));
     if (!valid() || this.consumed || !text) return denied;
 
-    this.proposal = undefined;
     if (confirming) {
       this.consumed = true;
       if (!draft || draft.turn === this.turn || args.requestId !== draft.id || !affirmative.test(text)) {
+        this.invalidateProposal();
         return "Not confirmed. Ask the user to state their current request.";
       }
+      this.proposal = undefined;
       if (draft.changed) return this.ask({ ...draft, id, turn: this.turn, changed: false });
       name = draft.name;
       text = draft.message;
       args = this.bridge.rewritten ? { text } : { utterances: 1 };
     } else {
-      if (affirmative.test(text) || (draft && (decline.test(text) ||
-          (this.bridge.rewritten && args.text === draft.message)))) {
+      const strayYes = (draft || this.turn <= this.blockAffirmativeThrough) && affirmative.test(text);
+      const staleRewrite = this.bridge.rewritten && typeof args.text === "string" && args.text.trim() === draft?.message;
+      if (draft) this.invalidateProposal();
+      else this.blockAffirmativeThrough = -1; // Only guard the immediate reply.
+      if (strayYes || (draft && (decline.test(text) || staleRewrite))) {
         this.consumed = true;
         return "Not confirmed. Do not act on an earlier request.";
       }

@@ -117,7 +117,7 @@ describe("Gemini Live", () => {
     expect(socket.result("fc-1")).toMatch(/confirm/);
     socket.content({ inputTranscription: { text: "yes" } });
     socket.confirm("fc-1");
-    await tick(300);
+    await tick(1500);
     expect(harness.sdk.callsTo("threads.send")[0]?.[0]).toMatchObject({ input: [{ text: "run the unit tests" }] });
   });
 
@@ -244,6 +244,66 @@ describe.each(["verbatim", "rewritten"] as const)("Gemini confirmation (%s)", (m
     return session;
   }
 
+  it.each(["Yes", "Yes, please", "Yes, go ahead", "Go ahead", "Confirm"])("forwards an unrelated agent reply: %s", async (reply) => {
+    const { socket, harness } = await start();
+    say(socket, reply, true);
+    socket.call("reply", "send_to_agent", { text: "Apply the migration." });
+    await tick();
+    expect(socket.result("reply")).toMatch(/^Sent/);
+    expect(harness.sdk.callsTo("threads.send")[0]?.[0]).toMatchObject({
+      input: [{ text: messageText === "rewritten" ? "Apply the migration." : reply }],
+    });
+  });
+
+  it.each(["cancelled", "interrupted", "cancelled then interrupted", "expired", "declined"])("blocks a stray yes for one turn after a proposal is %s", async (scenario) => {
+    const { socket, harness } = await propose();
+    if (scenario.startsWith("cancelled")) cancel(socket, "ask");
+    if (scenario.endsWith("interrupted")) socket.content({ interrupted: true, turnComplete: true });
+    if (scenario === "expired") {
+      say(socket, "what time is it?", true);
+      complete(socket);
+    }
+    if (scenario === "declined") {
+      say(socket, "no", true);
+      socket.confirm("ask");
+      complete(socket);
+    }
+    say(socket, "Yes", true);
+    socket.call("stale", "send_to_agent", { text: rewrite });
+    await tick();
+    expect(harness.sdk.callsTo("threads.send")).toEqual([]);
+    expect(socket.result("stale")).toMatch(/Not confirmed/);
+    complete(socket);
+    say(socket, "Yes, go ahead", true);
+    socket.call("fresh", "send_to_agent", { text: "Apply the migration." });
+    await tick();
+    expect(socket.result("fresh")).toMatch(/^Sent/);
+  });
+
+  it.each([true, false])("waits for a correction to a partial yes at 350 ms (early completion: %s)", async (early) => {
+    const { socket, harness } = await propose();
+    say(socket, "yes");
+    socket.confirm("ask");
+    if (early) complete(socket);
+    await tick(350);
+    expect(harness.sdk.callsTo("threads.send")).toEqual([]);
+    say(socket, ", actually don't deploy it");
+    await tick(1150);
+    expect(socket.result("confirm")).toMatch(/Not confirmed/);
+    expect(harness.sdk.callsTo("threads.send")).toEqual([]);
+  });
+
+  it.each([true, false])("releases a clean yes on the final marker or at the deadline (final: %s)", async (final) => {
+    const { socket, harness } = await propose();
+    say(socket, "yes");
+    socket.confirm("ask");
+    await tick(final ? 350 : 1499);
+    expect(harness.sdk.callsTo("threads.send")).toEqual([]);
+    if (final) socket.content({ inputTranscription: { finished: true } });
+    await tick(final ? 0 : 1);
+    expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
+  });
+
   it.each([100, 350])("keeps a constraint that arrives at %i ms, including after the readback", async (delay) => {
     const { socket, harness, events } = await start();
     say(socket, request);
@@ -258,14 +318,14 @@ describe.each(["verbatim", "rewritten"] as const)("Gemini confirmation (%s)", (m
     complete(socket);
     say(socket, "Yes, go ahead.");
     socket.confirm("ask");
-    await tick(300);
+    await tick(1500);
     if (delay === 350) {
       expect(harness.sdk.callsTo("threads.send")).toEqual([]);
       expect(socket.result("confirm")).toContain(request + suffix);
       complete(socket);
       say(socket, "yes");
       socket.confirm("confirm", "accept");
-      await tick(300);
+      await tick(1500);
     } else expect(socket.result("ask")).toContain(request + suffix);
     expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
     expect(harness.sdk.callsTo("threads.send")[0]?.[0]).toMatchObject({ input: [{ text: request + suffix }] });
@@ -287,7 +347,7 @@ describe.each(["verbatim", "rewritten"] as const)("Gemini confirmation (%s)", (m
     say(socket, "Yes, go ahead.", false);
     socket.confirm("ask");
     socket.confirm("ask", "duplicate");
-    await tick(300);
+    await tick(1500);
     expect(socket.result("confirm")).toMatch(/Sent to|was stopped|Agent status/);
     expect(socket.result("duplicate")).toMatch(/Not allowed/);
     socket.call("follow-up", "send_to_agent", { text: "unrelated" });
@@ -398,6 +458,38 @@ describe.each(["verbatim", "rewritten"] as const)("Gemini confirmation (%s)", (m
 });
 
 describe("Gemini response boundaries", () => {
+  it("rejects a stale rewrite with added whitespace", async () => {
+    const { socket, harness } = await startSession({ messageText: "rewritten" });
+    say(socket, request);
+    socket.call("ask", "send_to_agent", { text: rewrite });
+    await tick(300);
+    complete(socket);
+    say(socket, "actually just run tests", true);
+    socket.call("stale", "send_to_agent", { text: " " + rewrite + " " });
+    await tick();
+    expect(socket.result("stale")).toMatch(/Not confirmed/);
+    expect(harness.sdk.callsTo("threads.send")).toEqual([]);
+  });
+
+  it("absorbs both stale completions after two interruptions", async () => {
+    const { socket, harness } = await startSession();
+    socket.content(audio);
+    say(socket, "run");
+    socket.content({ interrupted: true });
+    socket.content({ interrupted: true });
+    complete(socket);
+    say(socket, " tests", true);
+    complete(socket);
+    socket.call("new", "send_to_agent");
+    await tick();
+    expect(harness.sdk.callsTo("threads.send")[0]?.[0]).toMatchObject({ input: [{ text: "run tests" }] });
+    complete(socket);
+    socket.call("stale", "stop_agent");
+    await tick(1500);
+    expect(socket.result("stale")).toMatch(/Not allowed/);
+    expect(harness.sdk.callsTo("threads.stop")).toEqual([]);
+  });
+
   it("does not confuse an older cancellation with the next output boundary", async () => {
     const { socket, harness } = await startSession();
     say(socket, "cancel this");
@@ -424,7 +516,7 @@ describe("Gemini response boundaries", () => {
     complete(socket);
     say(socket, "yes");
     socket.confirm("ask");
-    await tick(300);
+    await tick(1500);
     complete(socket);
     say(socket, "another request", true);
     socket.confirm("ask");
@@ -441,7 +533,7 @@ describe("Gemini response boundaries", () => {
     complete(socket);
     say(socket, "yes");
     socket.confirm("ask");
-    await tick(300);
+    await tick(1500);
     expect(socket.result("confirm")).toContain("too long");
     expect(harness.sdk.callsTo("threads.send")).toEqual([]);
   });
@@ -480,7 +572,7 @@ describe("Gemini response boundaries", () => {
     complete(socket);
     say(socket, "yes");
     socket.confirm("stop");
-    await tick(300);
+    await tick(1500);
     expect(harness.sdk.callsTo("threads.stop")).toHaveLength(1);
     expect(harness.sdk.callsTo("threads.send")).toEqual([]);
   });
